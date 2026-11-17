@@ -567,12 +567,12 @@ test('마감: 출국일을 늘리는 업로드가 만료 맞추기에서 실패�
   const ctx = testCtx();
   assert.deepEqual(await register(ctx, { expiresOn: '2026-11-21' }), { ok: true, expiresOn: '2026-11-21' });
   await subscribe(ctx, { expiresOn: '2026-11-21' });
-  // touchExpiry 배치(지켜보기·구독 EXPIREAT 둘)만 한 번 실패한다
+  // touchExpiry 배치(지켜보기·구독·환자 구독 EXPIREAT 셋)만 한 번 실패한다
   const inner = ctx.kv;
   let failed = false;
   ctx.kv = {
     async exec(batch) {
-      if (!failed && batch.length === 2 && batch.every((c) => c[0] === 'EXPIREAT')) {
+      if (!failed && batch.length === 3 && batch.every((c) => c[0] === 'EXPIREAT')) {
         failed = true;
         throw new KvError('KV_UNAVAILABLE');
       }

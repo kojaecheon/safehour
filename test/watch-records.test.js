@@ -34,9 +34,12 @@ import {
   indexMembers,
   dropIndexMember,
   deleteWatchData,
+  SUB_ROLE,
+  patientSubExists,
 } from '../lib/server/watch/records.js';
 import { watchKeyOf, ownerHashOf, writeHashOf } from '../lib/server/watch/keys.js';
-import { IDS, SECRET, testCtx, subscriptionFixture } from './watch-fixtures.js';
+import { openJson } from '../lib/server/watch/seal.js';
+import { IDS, SECRET, SEAL_KEY, testCtx, subscriptionFixture } from './watch-fixtures.js';
 
 const TODAY = '2026-11-20';
 
@@ -97,6 +100,8 @@ test('DAY_FIELD 이름', () => {
   assert.equal(DAY_FIELD.armed('14:30'), 'a:14:30');
   assert.equal(DAY_FIELD.pushed('14:30'), 'p:14:30');
   assert.equal(DAY_FIELD.closed('14:30'), 'k:14:30');
+  assert.equal(DAY_FIELD.patientArmed('14:30'), 'r:14:30');
+  assert.equal(DAY_FIELD.patientPushed('14:30'), 'n:14:30');
 });
 
 test('writeWatch onlyIfAbsent 는 이미 있으면 false 이고 덮어쓰지 않는다', async () => {
@@ -192,6 +197,9 @@ test('replaceDays: 새 날짜는 마감을 저장하고 색인에 넣는다', as
     claimed: [],
     closed: [],
     muted: false,
+    patientArmed: {},
+    patientPushed: [],
+    patientClaimed: [],
   });
   assert.deepEqual(await indexMembers(ctx, TODAY), [watchKey]);
   assert.deepEqual(await indexMembers(ctx, '2026-11-21'), [watchKey]);
@@ -591,8 +599,9 @@ test('writeWatch 는 덮어쓸 때 같은 exec 에서 구독 키의 만료도 �
   await writeSub(ctx, watchKey, { subId: 'SUBidFixture_0123456-a', ...subscription, lang: 'ko' }, '2026-11-21');
   const commands = recordKv(ctx);
   await writeWatch(ctx, watchKey, watchRecord({ expiresOn: '2026-11-30' }));
-  assert.equal(commands.length, 4, 'exec 한 번에 지켜보기·구독 만료·소유 집합을 쓴다');
+  assert.equal(commands.length, 5, 'exec 한 번에 지켜보기·구독 만료·환자 구독 만료·소유 집합을 쓴다');
   assert.deepEqual(commands[1], ['EXPIREAT', ctx.keys.sub(watchKey), watchExpiryUnix('2026-11-30')]);
+  assert.deepEqual(commands[2], ['EXPIREAT', ctx.keys.patientSub(watchKey), watchExpiryUnix('2026-11-30')]);
   ctx.clock.set('2026-11-29T00:00:00Z');
   assert.ok(await readSub(ctx, watchKey));
   // 구독이 없으면 EXPIREAT 는 아무것도 만들지 않는다
@@ -669,6 +678,9 @@ test('replaceDays: 빈 목록으로 날짜를 지워도 함께 있음 표시는 
     claimed: [],
     closed: [],
     muted: true,
+    patientArmed: {},
+    patientPushed: [],
+    patientClaimed: [],
   });
   assert.deepEqual(await indexMembers(ctx, TODAY), []);
   // 남긴 표시에도 날짜 만료가 걸려 있다
@@ -722,4 +734,377 @@ test('다른 지켜보기의 키 아래로 옮긴 봉인 구독은 열리지 않
   const [raw] = await ctx.kv.exec([['GET', ctx.keys.sub(a)]]);
   await ctx.kv.exec([['SET', ctx.keys.sub(b), raw]]);
   assert.equal(await readSub(ctx, b), null);
+});
+
+// ---- 환자 구독과 환자 마감 알림 표시 (환자 기기 푸시 계획 2026-11-18, 정한 값 2·3) ----
+
+function guardianSub() {
+  return { subId: 'SUBidFixture_0123456-g', ...subscriptionFixture().subscription, lang: 'ko' };
+}
+
+function patientSub() {
+  return { subId: 'SUBidFixture_0123456-p', ...subscriptionFixture().subscription, lang: 'ja' };
+}
+
+/** exec 단위로 명령 묶음을 쌓는다. '같은 exec' 를 단언할 때 쓴다 */
+function recordBatches(ctx) {
+  const batches = [];
+  const inner = ctx.kv;
+  ctx.kv = {
+    async exec(batch) {
+      batches.push(batch.map((c) => [...c]));
+      return inner.exec(batch);
+    },
+  };
+  return batches;
+}
+
+test('환자 구독은 보호자 구독과 다른 키에 봉인하고, 보호자 키의 봉인 값을 환자 키에 옮기면 readSub(role patient) 가 null 이다', async () => {
+  const ctx = testCtx();
+  const { watchKey } = await seedWatch(ctx);
+  const commands = recordKv(ctx);
+  const guardian = guardianSub();
+  const patient = patientSub();
+  await writeSub(ctx, watchKey, guardian, '2026-11-25');
+  await writeSub(ctx, watchKey, patient, '2026-11-25', { role: SUB_ROLE.PATIENT });
+  const sets = commands.filter((c) => c[0] === 'SET');
+  assert.deepEqual(
+    sets.map((c) => c[1]),
+    [ctx.keys.sub(watchKey), ctx.keys.patientSub(watchKey)],
+  );
+  const raw = JSON.stringify(commands);
+  for (const secretValue of [patient.endpoint, patient.p256dh, patient.auth]) {
+    assert.ok(!raw.includes(secretValue), '원문이 저장소로 나갔다');
+  }
+  const stored = JSON.parse(sets[1][2]);
+  assert.deepEqual(Object.keys(stored).sort(), ['sealed', 'subId', 'v']);
+  assert.equal(stored.v, 1);
+  // 봉인 aad 는 `${watchKey}:patient` 다
+  assert.deepEqual(openJson(stored.sealed, [SEAL_KEY], `${watchKey}:patient`), {
+    endpoint: patient.endpoint,
+    p256dh: patient.p256dh,
+    auth: patient.auth,
+    lang: patient.lang,
+  });
+  assert.equal(openJson(stored.sealed, [SEAL_KEY], watchKey), null);
+
+  assert.deepEqual(await readSub(ctx, watchKey), guardian);
+  assert.deepEqual(await readSub(ctx, watchKey, { role: SUB_ROLE.GUARDIAN }), guardian);
+  assert.deepEqual(await readSub(ctx, watchKey, { role: SUB_ROLE.PATIENT }), patient);
+
+  // 보호자 키의 봉인 값을 환자 키로 옮기면 열리지 않는다. 반대도 같다
+  const [guardianRaw, patientRaw] = await ctx.kv.exec([
+    ['GET', ctx.keys.sub(watchKey)],
+    ['GET', ctx.keys.patientSub(watchKey)],
+  ]);
+  await ctx.kv.exec([['SET', ctx.keys.patientSub(watchKey), guardianRaw]]);
+  assert.equal(await readSub(ctx, watchKey, { role: SUB_ROLE.PATIENT }), null);
+  await ctx.kv.exec([['SET', ctx.keys.sub(watchKey), patientRaw]]);
+  assert.equal(await readSub(ctx, watchKey), null);
+
+  // 모르는 역할은 저장소에 닿기 전에 던진다
+  const before = commands.length;
+  await assert.rejects(readSub(ctx, watchKey, { role: 'other' }), TypeError);
+  await assert.rejects(writeSub(ctx, watchKey, patient, '2026-11-25', { role: null }), TypeError);
+  await assert.rejects(deleteSub(ctx, watchKey, { role: 'Patient' }), TypeError);
+  assert.equal(commands.length, before);
+});
+
+test('writeSub role patient 는 보호자 구독을 건드리지 않고, deleteSub role patient 는 환자 구독만 지운다', async () => {
+  const ctx = testCtx();
+  const { watchKey, record } = await seedWatch(ctx, { expiresOn: '2026-11-30' });
+  const guardian = guardianSub();
+  const patient = patientSub();
+  await writeSub(ctx, watchKey, guardian, record.expiresOn);
+  const commands = recordKv(ctx);
+  // 앞에서 읽은 출국일(11-21)이 지켜보기(11-30)와 다르면 환자 구독 키의 만료를 지켜보기에 맞춘다
+  assert.deepEqual(await writeSub(ctx, watchKey, patient, '2026-11-21', { role: SUB_ROLE.PATIENT }), record);
+  assert.ok(
+    commands.every((c) => c[1] !== ctx.keys.sub(watchKey)),
+    '보호자 구독 키에 명령이 없다',
+  );
+  assert.deepEqual(
+    commands.map((c) => [c[0], c[1]]),
+    [
+      ['SET', ctx.keys.patientSub(watchKey)],
+      ['GET', ctx.keys.watch(watchKey)],
+      ['EXPIREAT', ctx.keys.patientSub(watchKey)],
+    ],
+  );
+  assert.equal(commands[2][2], watchExpiryUnix('2026-11-30'));
+  assert.deepEqual(await readSub(ctx, watchKey), guardian);
+
+  const before = commands.length;
+  await deleteSub(ctx, watchKey, { role: SUB_ROLE.PATIENT });
+  assert.deepEqual(commands.slice(before), [['DEL', ctx.keys.patientSub(watchKey)]]);
+  assert.equal(await readSub(ctx, watchKey, { role: SUB_ROLE.PATIENT }), null);
+  assert.deepEqual(await readSub(ctx, watchKey), guardian);
+
+  // 역할 없이 부르면 지금처럼 보호자 구독만 지운다
+  await writeSub(ctx, watchKey, patient, record.expiresOn, { role: SUB_ROLE.PATIENT });
+  const mark = commands.length;
+  await deleteSub(ctx, watchKey);
+  assert.deepEqual(commands.slice(mark), [['DEL', ctx.keys.sub(watchKey)]]);
+  assert.equal(await readSub(ctx, watchKey), null);
+  assert.deepEqual(await readSub(ctx, watchKey, { role: SUB_ROLE.PATIENT }), patient);
+});
+
+test('patientSubExists 는 환자 구독 키만 본다', async () => {
+  const ctx = testCtx();
+  const { watchKey } = await seedWatch(ctx);
+  assert.equal(await patientSubExists(ctx, watchKey), false);
+  await writeSub(ctx, watchKey, guardianSub(), '2026-11-25');
+  assert.equal(await patientSubExists(ctx, watchKey), false);
+  await writeSub(ctx, watchKey, patientSub(), '2026-11-25', { role: SUB_ROLE.PATIENT });
+  const commands = recordKv(ctx);
+  assert.equal(await patientSubExists(ctx, watchKey), true);
+  assert.deepEqual(commands, [['EXISTS', ctx.keys.patientSub(watchKey)]]);
+  await deleteSub(ctx, watchKey);
+  assert.equal(await patientSubExists(ctx, watchKey), true);
+  await deleteSub(ctx, watchKey, { role: SUB_ROLE.PATIENT });
+  assert.equal(await patientSubExists(ctx, watchKey), false);
+});
+
+test('replaceDays: 빠진 시각의 r:·n: 를 지우고 r: 메시지 id 도 돌려준다', async () => {
+  const ctx = testCtx();
+  const { watchKey } = await seedWatch(ctx);
+  await replaceDays(ctx, watchKey, [{ date: TODAY, deadlines: ['14:30', '18:00'] }]);
+  await setDayField(ctx, watchKey, TODAY, DAY_FIELD.armed('14:30'), 'm1');
+  await setDayField(ctx, watchKey, TODAY, DAY_FIELD.patientArmed('14:30'), 'r1');
+  await setDayField(ctx, watchKey, TODAY, DAY_FIELD.patientPushed('14:30'), 's');
+  await setDayField(ctx, watchKey, TODAY, DAY_FIELD.patientArmed('18:00'), 'r2');
+  // 16:00 은 마감 목록에 없고 환자 보내는 중(n: 1) 표시만 남아 있다. 이것도 지운다
+  assert.equal(await claimDayField(ctx, watchKey, TODAY, DAY_FIELD.patientPushed('16:00')), true);
+
+  const out = await replaceDays(ctx, watchKey, [{ date: TODAY, deadlines: ['18:00'] }]);
+  assert.deepEqual(out, { removedMessageIds: ['m1', 'r1'], changed: 1 });
+  const day = await readDay(ctx, watchKey, TODAY);
+  assert.deepEqual(day.armed, {});
+  assert.deepEqual(day.patientArmed, { '18:00': 'r2' });
+  assert.deepEqual([day.patientPushed, day.patientClaimed], [[], []]);
+
+  // 빈 목록으로 날짜를 지우면 남은 r: 메시지 id 도 돌려준다
+  assert.deepEqual(await replaceDays(ctx, watchKey, [{ date: TODAY, deadlines: [] }]), {
+    removedMessageIds: ['r2'],
+    changed: 1,
+  });
+  assert.equal(await readDay(ctx, watchKey, TODAY), null);
+
+  // 보호자 표시만 있는 날은 지우는 명령이 지금과 같다(c:·a:·p:·k: 넷)
+  const plain = testCtx();
+  await seedWatch(plain);
+  await replaceDays(plain, watchKey, [{ date: TODAY, deadlines: ['14:30', '18:00'] }]);
+  await setDayField(plain, watchKey, TODAY, DAY_FIELD.armed('14:30'), 'm1');
+  const commands = recordKv(plain);
+  await replaceDays(plain, watchKey, [{ date: TODAY, deadlines: ['18:00'] }]);
+  assert.deepEqual(
+    commands.find((c) => c[0] === 'HDEL'),
+    ['HDEL', plain.keys.day(watchKey, TODAY), 'c:14:30', 'a:14:30', 'p:14:30', 'k:14:30'],
+  );
+});
+
+test('replaceDays: 같은 목록을 다시 올리면 r:·n: 가 그대로다', async () => {
+  const ctx = testCtx();
+  const { watchKey } = await seedWatch(ctx);
+  await replaceDays(ctx, watchKey, [{ date: TODAY, deadlines: ['14:30', '18:00'] }]);
+  await setDayField(ctx, watchKey, TODAY, DAY_FIELD.patientArmed('14:30'), 'r1');
+  await setDayField(ctx, watchKey, TODAY, DAY_FIELD.patientPushed('14:30'), 's');
+  assert.equal(await claimDayField(ctx, watchKey, TODAY, DAY_FIELD.patientPushed('18:00')), true);
+  const before = await readDay(ctx, watchKey, TODAY);
+
+  const commands = recordKv(ctx);
+  assert.deepEqual(await replaceDays(ctx, watchKey, [{ date: TODAY, deadlines: ['14:30', '18:00'] }]), {
+    removedMessageIds: [],
+    changed: 0,
+  });
+  assert.ok(commands.every((c) => c[0] === 'HGETALL'), '쓰기 명령이 없다');
+  assert.deepEqual(await readDay(ctx, watchKey, TODAY), before);
+  assert.deepEqual(before.patientArmed, { '14:30': 'r1' });
+  assert.deepEqual(before.patientPushed, ['14:30']);
+  assert.deepEqual(before.patientClaimed, ['18:00']);
+});
+
+test('touchExpiry 는 환자 구독 키의 만료도 맞춘다', async () => {
+  const ctx = testCtx();
+  const { watchKey } = await seedWatch(ctx, { expiresOn: '2026-11-21' });
+  await writeSub(ctx, watchKey, patientSub(), '2026-11-21', { role: SUB_ROLE.PATIENT });
+  const commands = recordKv(ctx);
+  await touchExpiry(ctx, watchKey, '2026-11-30');
+  const at = watchExpiryUnix('2026-11-30');
+  assert.deepEqual(commands, [
+    ['EXPIREAT', ctx.keys.watch(watchKey), at],
+    ['EXPIREAT', ctx.keys.sub(watchKey), at],
+    ['EXPIREAT', ctx.keys.patientSub(watchKey), at],
+  ]);
+  // 이전 만료(2026-11-28T15:00Z)를 지나도 남고, 새 만료(2026-12-07T15:00Z)에 사라진다
+  ctx.clock.set('2026-11-29T00:00:00Z');
+  assert.ok(await readSub(ctx, watchKey, { role: SUB_ROLE.PATIENT }));
+  ctx.clock.set('2026-12-07T15:00:00Z');
+  assert.equal(await readSub(ctx, watchKey, { role: SUB_ROLE.PATIENT }), null);
+});
+
+test('writeWatch dropPatientSub 는 같은 exec 에서 환자 구독을 지우고 보호자 구독은 남긴다', async () => {
+  const ctx = testCtx();
+  const { watchKey, record } = await seedWatch(ctx);
+  const guardian = guardianSub();
+  const patient = patientSub();
+  await writeSub(ctx, watchKey, guardian, record.expiresOn);
+  await writeSub(ctx, watchKey, patient, record.expiresOn, { role: SUB_ROLE.PATIENT });
+  const batches = recordBatches(ctx);
+  const next = watchRecord({ writeHash: writeHashOf('N'.repeat(43)), registrations: 1 });
+  assert.equal(await writeWatch(ctx, watchKey, next, { dropPatientSub: true }), true);
+  assert.equal(batches.length, 1, 'exec 한 번');
+  assert.deepEqual(
+    batches[0].map((c) => [c[0], c[1]]),
+    [
+      ['SET', ctx.keys.watch(watchKey)],
+      ['EXPIREAT', ctx.keys.sub(watchKey)],
+      ['DEL', ctx.keys.patientSub(watchKey)],
+      ['SADD', ctx.keys.owner(next.ownerHash)],
+      ['EXPIREAT', ctx.keys.owner(next.ownerHash)],
+    ],
+  );
+  assert.deepEqual(await readWatch(ctx, watchKey), next);
+  assert.equal(await readSub(ctx, watchKey, { role: SUB_ROLE.PATIENT }), null);
+  assert.deepEqual(await readSub(ctx, watchKey), guardian);
+
+  // dropPatientSub 없이 덮어쓰면 환자 구독은 남고 만료가 새 출국일에 맞춰진다
+  await writeSub(ctx, watchKey, patient, record.expiresOn, { role: SUB_ROLE.PATIENT });
+  const mark = batches.length;
+  await writeWatch(ctx, watchKey, watchRecord({ expiresOn: '2026-11-30' }));
+  assert.deepEqual(batches[mark][2], ['EXPIREAT', ctx.keys.patientSub(watchKey), watchExpiryUnix('2026-11-30')]);
+  // 이전 만료(11-25 기준 2026-12-02T15:00Z)를 지나도 남는다
+  ctx.clock.set('2026-12-03T00:00:00Z');
+  assert.deepEqual(await readSub(ctx, watchKey, { role: SUB_ROLE.PATIENT }), patient);
+});
+
+test('deleteWatchData 는 환자 구독을 지우고 r: 메시지 id 를 돌려준다', async () => {
+  const ctx = testCtx();
+  const commands = recordKv(ctx);
+  const { watchKey, record } = await seedWatch(ctx);
+  await addOwnerWatch(ctx, record.ownerHash, watchKey);
+  await writeSub(ctx, watchKey, guardianSub(), record.expiresOn);
+  await writeSub(ctx, watchKey, patientSub(), record.expiresOn, { role: SUB_ROLE.PATIENT });
+  await replaceDays(ctx, watchKey, [
+    { date: TODAY, deadlines: ['14:30'] },
+    { date: '2026-11-21', deadlines: ['18:00'] },
+  ]);
+  await setDayField(ctx, watchKey, TODAY, DAY_FIELD.armed('14:30'), 'm1');
+  await setDayField(ctx, watchKey, TODAY, DAY_FIELD.patientArmed('14:30'), 'r1');
+  await setDayField(ctx, watchKey, TODAY, DAY_FIELD.patientPushed('14:30'), 's');
+  await setDayField(ctx, watchKey, '2026-11-21', DAY_FIELD.patientArmed('18:00'), 'r2');
+
+  const out = await deleteWatchData(ctx, watchKey, record);
+  assert.deepEqual(out.messageIds.sort(), ['m1', 'r1', 'r2']);
+  assert.equal(await patientSubExists(ctx, watchKey), false);
+  assert.equal(await readSub(ctx, watchKey, { role: SUB_ROLE.PATIENT }), null);
+  assert.deepEqual(await leftovers(ctx, commands, watchKey), []);
+});
+
+test('clearArmedAndReadSubExists role patient 는 r: 를 지우고 환자 구독 키를 읽으며 a: 는 그대로다', async () => {
+  const ctx = testCtx();
+  const { watchKey } = await seedWatch(ctx);
+  const key = ctx.keys.day(watchKey, TODAY);
+  await replaceDays(ctx, watchKey, [{ date: TODAY, deadlines: ['14:30'] }]);
+  await setDayField(ctx, watchKey, TODAY, DAY_FIELD.armed('14:30'), 'm1');
+  await setDayField(ctx, watchKey, TODAY, DAY_FIELD.pushed('14:30'), '1');
+  await setDayField(ctx, watchKey, TODAY, DAY_FIELD.patientArmed('14:30'), 'r1');
+  await setDayField(ctx, watchKey, TODAY, DAY_FIELD.patientPushed('14:30'), '1');
+  // 보호자 구독만 있다. 환자 구독 키를 보므로 false 다
+  await writeSub(ctx, watchKey, guardianSub(), '2026-11-25');
+  const commands = recordKv(ctx);
+  assert.equal(await clearArmedAndReadSubExists(ctx, watchKey, TODAY, '14:30', { role: SUB_ROLE.PATIENT }), false);
+  assert.deepEqual(commands, [
+    ['HDEL', key, 'r:14:30'],
+    ['EXISTS', ctx.keys.patientSub(watchKey)],
+  ]);
+  let day = await readDay(ctx, watchKey, TODAY);
+  assert.deepEqual(
+    [day.armed, day.claimed, day.patientArmed, day.patientClaimed],
+    [{ '14:30': 'm1' }, ['14:30'], {}, ['14:30']],
+  );
+
+  // alsoPushed 이면 n: 도 함께 지운다. 환자 구독이 있으면 true
+  await setDayField(ctx, watchKey, TODAY, DAY_FIELD.patientArmed('14:30'), 'r2');
+  await writeSub(ctx, watchKey, patientSub(), '2026-11-25', { role: SUB_ROLE.PATIENT });
+  const before = commands.length;
+  assert.equal(
+    await clearArmedAndReadSubExists(ctx, watchKey, TODAY, '14:30', { alsoPushed: true, role: SUB_ROLE.PATIENT }),
+    true,
+  );
+  assert.deepEqual(commands.slice(before), [
+    ['HDEL', key, 'n:14:30', 'r:14:30'],
+    ['EXISTS', ctx.keys.patientSub(watchKey)],
+  ]);
+  day = await readDay(ctx, watchKey, TODAY);
+  assert.deepEqual(
+    [day.armed, day.claimed, day.patientArmed, day.patientClaimed],
+    [{ '14:30': 'm1' }, ['14:30'], {}, []],
+  );
+
+  // clearArmedAndReadDay 도 역할의 필드를 지우고 같은 exec 에서 다시 읽는다
+  await setDayField(ctx, watchKey, TODAY, DAY_FIELD.patientArmed('14:30'), 'r3');
+  await setDayField(ctx, watchKey, TODAY, DAY_FIELD.patientPushed('14:30'), '1');
+  const mark = commands.length;
+  const read = await clearArmedAndReadDay(ctx, watchKey, TODAY, '14:30', { alsoPushed: true, role: SUB_ROLE.PATIENT });
+  assert.deepEqual(commands.slice(mark), [
+    ['HDEL', key, 'n:14:30', 'r:14:30'],
+    ['HGETALL', key],
+  ]);
+  assert.deepEqual(
+    [read.armed, read.claimed, read.patientArmed, read.patientClaimed],
+    [{ '14:30': 'm1' }, ['14:30'], {}, []],
+  );
+});
+
+test('markSentAndReadDay role patient 는 n: 를 s 로 바꾸고 p: 는 그대로다', async () => {
+  const ctx = testCtx();
+  const { watchKey } = await seedWatch(ctx);
+  const key = ctx.keys.day(watchKey, TODAY);
+  await replaceDays(ctx, watchKey, [{ date: TODAY, deadlines: ['14:30'] }]);
+  assert.equal(await claimDayField(ctx, watchKey, TODAY, DAY_FIELD.pushed('14:30')), true);
+  assert.equal(await claimDayField(ctx, watchKey, TODAY, DAY_FIELD.patientPushed('14:30')), true);
+  const commands = recordKv(ctx);
+  const day = await markSentAndReadDay(ctx, watchKey, TODAY, '14:30', { role: SUB_ROLE.PATIENT });
+  assert.deepEqual(commands, [
+    ['HSET', key, 'n:14:30', 's'],
+    ['EXPIREAT', key, dayExpiryUnix(TODAY)],
+    ['HGETALL', key],
+  ]);
+  assert.deepEqual([day.patientPushed, day.patientClaimed], [['14:30'], []]);
+  assert.deepEqual([day.pushed, day.claimed], [[], ['14:30']]);
+});
+
+test('readDay 는 r:·n: 를 patientArmed·patientPushed·patientClaimed 로 나눠 읽는다', async () => {
+  const ctx = testCtx();
+  const { watchKey } = await seedWatch(ctx);
+  await replaceDays(ctx, watchKey, [{ date: TODAY, deadlines: ['14:30', '18:00', '20:00'] }]);
+  await setDayField(ctx, watchKey, TODAY, DAY_FIELD.armed('14:30'), 'm1');
+  await setDayField(ctx, watchKey, TODAY, DAY_FIELD.pushed('20:00'), 's');
+  // 정렬을 보려고 늦은 시각부터 쓴다
+  await setDayField(ctx, watchKey, TODAY, DAY_FIELD.patientArmed('18:00'), 'r2');
+  await setDayField(ctx, watchKey, TODAY, DAY_FIELD.patientArmed('14:30'), 'r1');
+  await setDayField(ctx, watchKey, TODAY, DAY_FIELD.patientPushed('18:00'), 's');
+  await setDayField(ctx, watchKey, TODAY, DAY_FIELD.patientPushed('14:30'), 's');
+  await setDayField(ctx, watchKey, TODAY, DAY_FIELD.patientPushed('20:00'), '1');
+  // 시각 형식이 아닌 필드는 읽지 않는다
+  await setDayField(ctx, watchKey, TODAY, 'r:9:00', 'rx');
+  await setDayField(ctx, watchKey, TODAY, 'n:24:00', 's');
+  const expected = {
+    deadlines: ['14:30', '18:00', '20:00'],
+    confirmed: [],
+    armed: { '14:30': 'm1' },
+    pushed: ['20:00'],
+    claimed: [],
+    closed: [],
+    muted: false,
+    patientArmed: { '14:30': 'r1', '18:00': 'r2' },
+    patientPushed: ['14:30', '18:00'],
+    patientClaimed: ['20:00'],
+  };
+  const day = await readDay(ctx, watchKey, TODAY);
+  assert.deepEqual(day, expected);
+  assert.deepEqual(day.patientPushed, ['14:30', '18:00']);
+  // readDays 도 같은 모양이다
+  assert.deepEqual((await readDays(ctx, watchKey, [TODAY])).get(TODAY), expected);
 });

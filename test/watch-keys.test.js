@@ -138,6 +138,45 @@ test('redisKeys 는 환경 이름을 접두사에 넣는다', () => {
   assert.throws(() => redisKeys('staging'), TypeError);
 });
 
+test('patientSub 키는 sh:<ns>:sp:<wk> 이고 watch·sub·day·owner·index·rate 키와 겹치지 않는다', () => {
+  const k = redisKeys('prev');
+  assert.equal(k.patientSub('K'), 'sh:prev:sp:K');
+  assert.equal(redisKeys('prod').patientSub('K'), 'sh:prod:sp:K');
+  const wk = watchKeyOf(IDS.watchId, SECRET);
+  const patient = k.patientSub(wk);
+  const others = [k.watch(wk), k.sub(wk), k.day(wk, '2026-11-20'), k.owner(wk), k.index('2026-11-20'), k.rate(wk, 12)];
+  // 종류 칸(sh:<ns>:<종류>:)이 다른 키와 달라, 어떤 값을 넣어도 같은 이름이 나오지 않는다
+  const kind = (key) => key.split(':')[2];
+  assert.equal(kind(patient), 'sp');
+  for (const other of others) {
+    assert.notEqual(patient, other);
+    assert.notEqual(kind(other), 'sp');
+  }
+});
+
+test('dedupIdOf·topicOf: role 없이 부른 값은 바꾸기 전 고정값과 같고 patient 는 다르며 길이가 같다', () => {
+  const slot = { watchKey: 'K', date: '2026-11-20', time: '14:30' };
+  // 역할을 더하기 전 코드로 만든 값이다. 보호자 값이 바뀌면 이미 걸린 예약과 중복 제거 id 가 달라 두 번 걸린다
+  const GUARDIAN_DEDUP = 'c4tiMSsqTwcCcsqx0tYCjmJHf-bjh-rit92lHw95Hq0';
+  const GUARDIAN_TOPIC = 'Ke2gLsHl0TYbkQfqFxvPqCosuMiWAd2d';
+  assert.equal(dedupIdOf(slot, SECRET), GUARDIAN_DEDUP);
+  assert.equal(dedupIdOf({ ...slot, role: 'guardian' }, SECRET), GUARDIAN_DEDUP);
+  assert.equal(topicOf(slot, SECRET), GUARDIAN_TOPIC);
+  assert.equal(topicOf({ ...slot, role: 'guardian' }, SECRET), GUARDIAN_TOPIC);
+  const patientDedup = dedupIdOf({ ...slot, role: 'patient' }, SECRET);
+  const patientTopic = topicOf({ ...slot, role: 'patient' }, SECRET);
+  assert.notEqual(patientDedup, GUARDIAN_DEDUP);
+  assert.notEqual(patientTopic, GUARDIAN_TOPIC);
+  assert.match(patientDedup, B64URL_43);
+  assert.match(patientTopic, /^[A-Za-z0-9_-]{32}$/);
+  assert.notEqual(patientDedup.slice(0, 32), patientTopic);
+  // 모르는 역할은 보호자 값으로 떨어지지 않고 던진다
+  for (const role of ['other', null, 'Patient']) {
+    assert.throws(() => dedupIdOf({ ...slot, role }, SECRET), TypeError);
+    assert.throws(() => topicOf({ ...slot, role }, SECRET), TypeError);
+  }
+});
+
 test('봉인을 풀면 원래 값이고, 한 글자라도 바뀌면 null 이다', () => {
   const value = { endpoint: 'https://fcm.googleapis.com/fcm/send/x', p256dh: 'P', auth: 'A', lang: 'ko' };
   const sealed = sealJson(value, SEAL_KEY);
@@ -194,7 +233,8 @@ test('키가 틀리거나 형식이 아니면 null 이고 던지지 않는다', 
   assert.equal(openJson(sealJson(null, SEAL_KEY), [SEAL_KEY]), null);
 });
 
-// backBad·deadlinesBad·arm 은 서비스 검토(2026-11-15)에서, armFail 과 로그인 없는 보호자의 *Open 셋은 최종 검토(같은 날)에서 더했다
+// backBad·deadlinesBad·arm 은 서비스 검토(2026-11-15)에서, armFail 과 로그인 없는 보호자의 *Open 셋은 최종 검토(같은 날)에서 더했다.
+// remind·remindBad·patientPush 는 환자 기기 푸시 계획(2026-11-18, 정한 값 4)에서 더했다
 test('WATCH_LIMITS 는 계획의 값이고 고쳐지지 않는다', () => {
   assert.deepEqual(WATCH_LIMITS, {
     create: { limit: 10, windowSec: 3600 },
@@ -211,6 +251,9 @@ test('WATCH_LIMITS 는 계획의 값이고 고쳐지지 않는다', () => {
     push: { limit: 20, windowSec: 86400 },
     arm: { limit: 120, windowSec: 86400 },
     armFail: { limit: 40, windowSec: 86400 },
+    remind: { limit: 10, windowSec: 3600 },
+    remindBad: { limit: 30, windowSec: 3600 },
+    patientPush: { limit: 20, windowSec: 86400 },
     maxWatchesPerOwner: 3,
     maxRegistrations: 5,
     maxDays: 46,
