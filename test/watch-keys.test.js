@@ -165,6 +165,9 @@ test('dedupIdOf·topicOf: role 없이 부른 값은 바꾸기 전 고정값과 �
   assert.equal(topicOf({ ...slot, role: 'guardian' }, SECRET), GUARDIAN_TOPIC);
   const patientDedup = dedupIdOf({ ...slot, role: 'patient' }, SECRET);
   const patientTopic = topicOf({ ...slot, role: 'patient' }, SECRET);
+  // 환자 값도 고정한다. 문맥 문자열이 바뀌면 이미 걸린 환자 예약과 중복 제거 id 가 어긋난다
+  assert.equal(patientDedup, 'cnXeKr70xhoDojUoSBBT_kVUXyXayTFV52QzVPyx-cY');
+  assert.equal(patientTopic, '8A55yrUc34icKxzCvipV7mGfgORqRXBF');
   assert.notEqual(patientDedup, GUARDIAN_DEDUP);
   assert.notEqual(patientTopic, GUARDIAN_TOPIC);
   assert.match(patientDedup, B64URL_43);
