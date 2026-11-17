@@ -101,11 +101,17 @@ async function settle(rounds = 30) {
   for (let i = 0; i < rounds; i += 1) await new Promise((resolve) => setImmediate(resolve));
 }
 
+/**
+ * 조건이 올 때까지 setImmediate 로 한 바퀴씩 양보한다. 한도는 바퀴 수가 아니라 실제 시각 2초다: 부하가 크면 webcrypto 의
+ * digest(스레드 풀)가 몇백 바퀴보다 늦게 끝난다. 시험의 가짜 시계(clock.ms)와 가짜 타이머는 쓰지 않는다
+ */
 async function until(check, message = '조건이 오지 않았다') {
-  for (let i = 0; i < 500; i += 1) {
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline) {
     if (check()) return;
     await new Promise((resolve) => setImmediate(resolve));
   }
+  if (check()) return;
   assert.fail(message);
 }
 

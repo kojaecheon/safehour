@@ -6,10 +6,13 @@
 //     endpoint 원문, p256dh, auth, 쓰기 토큰은 들어와도 버린다. 형식이 틀리면 null 로 읽는다(일부만 살리지 않는다)
 //   - writePatientPush 는 쓰기 가능할 때만(보기 전용 예외를 늘리지 않는다). 읽기는 보기 전용에서도 된다
 //   - null 이 아닌 기록은 같은 계정의 guardianWatch 가 ON 이고 watchId 가 같을 때만 쓴다(아니면 NO_GUARDIAN_WATCH)
+//   - endpointHash 자리에 그 지켜보기의 쓰기 토큰이 오면 INVALID 다(둘은 형식이 같아 형식 검사로는 가려지지 않는다)
 //   - 지켜보기를 지우는 길 다섯(끄기, 체류 삭제, 동의 철회, 출국 7일 뒤 자동 삭제, 내 정보 지우기)이 patientPush 를 지우고, 서버 삭제
-//     대기에는 지켜보기 삭제 { watchId, writeToken } 하나만 남긴다(환자 구독은 DELETE /api/watch 가 함께 지운다)
+//     대기에는 지켜보기 삭제 { watchId, writeToken } 하나만 남긴다(환자 구독은 DELETE /api/watch 가 함께 지운다).
+//     retireWatchOf 는 서버 삭제 대기를 쓴 뒤 patientPush 를 지운다(환자 기록 주제를 받은 쪽이 대기를 읽으면 이미 들어 있다).
+//     지켜보기 레코드 없이 남은 patientPush 도 지운다
 //   - writeGuardianWatch 가 null, 다른 쓰기 토큰, 다른 watchId, ON 이 아닌 상태를 쓰면 patientPush 를 같은 동기 구간에 지운다
-//     (지켜보기 주제를 알릴 때 이미 없다). 같은 토큰으로 다시 쓰면 남긴다
+//     (지켜보기 주제를 알릴 때 이미 없다). 지켜보기 쓰기가 저장소 실패로 실패해도 지운다. 같은 토큰으로 다시 쓰면 남긴다
 //   - 계정이 다르면 섞이지 않는다
 //
 // 저장소는 메모리, 시계와 fetch 는 주입한다. 외부 호출은 없다.
@@ -122,6 +125,27 @@ function putRaw(storage, key, data) {
 }
 
 const patientKeyOf = (accountKey) => accountRecordKey(accountKey, RECORD.patientPush);
+
+/** 고른 키의 setItem·removeItem 이 던지는 저장소(쓰기 막힘 흉내, store-guardian-watch 시험의 throwingStorage 와 같은 방식) */
+function throwingStorage(shouldThrow) {
+  const inner = createMemoryStorage();
+  return {
+    get length() {
+      return inner.length;
+    },
+    key: (index) => inner.key(index),
+    getItem: (key) => inner.getItem(key),
+    setItem(key, value) {
+      if (shouldThrow(key)) throw new Error('QuotaExceededError');
+      inner.setItem(key, value);
+    },
+    removeItem(key) {
+      if (shouldThrow(key)) throw new Error('SecurityError');
+      inner.removeItem(key);
+    },
+    clear: () => inner.clear(),
+  };
+}
 
 describe('patientPush 기록', () => {
   test('patientPush 는 다섯 필드만 담고 endpoint 원문, p256dh, auth, writeToken 이 들어와도 버린다', () => {
@@ -267,6 +291,28 @@ describe('patientPush 기록', () => {
     assert.deepEqual(store.readPatientPush(), patient(2));
     assert.deepEqual(topics, ['patientPush']);
   });
+
+  test('endpointHash 자리에 쓰기 토큰이 오면 INVALID 이고 쓰지 않는다', () => {
+    const INVALID = { ok: false, code: STORE_ERROR.INVALID };
+    const { storage, store } = setup();
+    store.writeGuardianWatch(watchRecord(1));
+    const topics = [];
+    store.subscribe(RECORD.patientPush, (event) => topics.push(event.topic));
+
+    const swapped = patient(1, { endpointHash: writeTokenOf(1) });
+    assert.deepEqual(normalizePatientPush(swapped), swapped, '형식만으로는 가려지지 않는다(둘 다 base64url 43자)');
+    assert.deepEqual(store.writePatientPush(swapped), INVALID);
+    assert.deepEqual(store.writePatientPush({ ...swapped, pendingOff: true }), INVALID, '끄는 중 기록도 같다');
+    assert.equal(storage.getItem(patientKeyOf(ACCOUNT_A)), null);
+    assert.deepEqual(topics, []);
+
+    // 저장된 기록이 있어도 덮지 않는다
+    assert.deepEqual(store.writePatientPush(patient(1)), { ok: true });
+    assert.deepEqual(store.writePatientPush(swapped), INVALID);
+    assert.deepEqual(store.readPatientPush(), patient(1));
+    assert.ok(!storage.getItem(patientKeyOf(ACCOUNT_A)).includes(writeTokenOf(1)), '쓰기 토큰이 기록에 남지 않는다');
+    assert.deepEqual(topics, ['patientPush']);
+  });
 });
 
 describe('지켜보기 수명을 따라 지움', () => {
@@ -308,6 +354,55 @@ describe('지켜보기 수명을 따라 지움', () => {
         assert.deepEqual(call.body, idsOf(1), name);
       }
       assert.ok(!t.storage.getItem(DEVICE_KEY.pendingServerDelete).includes(ENDPOINT_HASH), name);
+    }
+  });
+
+  test('retireWatchOf 는 서버 삭제 대기를 쓴 뒤 patientPush 를 지운다(주제 리스너가 대기를 읽으면 이미 들어 있다)', () => {
+    const paths = [
+      ['서버 알림 끄기(retireGuardianWatch)', ({ store }) => assert.deepEqual(store.retireGuardianWatch(), { ok: true })],
+      ['체류 삭제(deleteStay)', ({ store }) => assert.deepEqual(store.deleteStay(), { ok: true })],
+      ['민감정보 동의 철회(withdrawSensitiveConsent)', ({ store }) => assert.equal(store.withdrawSensitiveConsent().ok, true)],
+    ];
+    for (const [name, run] of paths) {
+      const t = setupOn({ deleteStatus: 503 });
+      t.store.writeStay(makeStay());
+      const seen = [];
+      t.store.subscribe(RECORD.patientPush, () => seen.push(t.store.readPendingServerDelete()));
+
+      run(t);
+      // 체류 삭제는 끝에 모든 주제를 한 번 더 알린다. 첫 알림이 retireWatchOf 안의 것이다
+      assert.ok(seen.length > 0, name);
+      for (const pending of seen) assert.deepEqual(pending, [idsOf(1)], `${name}: 환자 기록 주제를 알릴 때 대기에 지켜보기 삭제가 있다`);
+      assert.equal(t.store.readPatientPush(), null, name);
+    }
+  });
+
+  test('지켜보기 레코드 없이 남은 patientPush 도 retireWatchOf 를 거치는 길이 지운다', () => {
+    const paths = [
+      ['서버 알림 끄기(retireGuardianWatch)', ({ store }) => assert.deepEqual(store.retireGuardianWatch(), { ok: true })],
+      [
+        '출국 7일 뒤 자동 삭제(onAppOpen, 로그인 없이)',
+        ({ store, clock }) => {
+          clock.ms = Date.parse('2026-10-15T08:00:00+09:00');
+          assert.equal(store.getStatus().authenticated, false);
+          assert.equal(store.onAppOpen().autoDeletedAccounts, 1);
+        },
+      ],
+    ];
+    for (const [name, run] of paths) {
+      const t = setup();
+      t.store.writeStay(makeStay());
+      putRaw(t.storage, patientKeyOf(ACCOUNT_A), patient(1));
+      assert.equal(t.store.readGuardianWatch(), null);
+      assert.deepEqual(t.store.readPatientPush(), patient(1));
+      const topics = [];
+      t.store.subscribe(RECORD.patientPush, (event) => topics.push(event.topic));
+
+      run(t);
+      assert.equal(t.storage.getItem(patientKeyOf(ACCOUNT_A)), null, `${name}: 기록이 저장소에 없다`);
+      assert.equal(t.store.readPatientPush(), null, name);
+      assert.ok(topics.includes('patientPush'), `${name}: 주제를 알린다`);
+      assert.deepEqual(t.store.readPendingServerDelete(), [], `${name}: 지운 지켜보기가 없으니 대기도 없다`);
     }
   });
 
@@ -362,6 +457,34 @@ describe('지켜보기 수명을 따라 지움', () => {
     putRaw(orphan.storage, patientKeyOf(ACCOUNT_A), patient(1));
     assert.deepEqual(orphan.store.writeGuardianWatch(null), { ok: true });
     assert.equal(orphan.storage.getItem(patientKeyOf(ACCOUNT_A)), null);
+  });
+
+  test('writeGuardianWatch 의 지켜보기 쓰기가 저장소 실패로 실패해도 patientPush 는 지운다', () => {
+    const cases = [
+      ['다시 등록(같은 watchId, 새 토큰)', watchRecord(1, { writeToken: writeTokenOf(9) })],
+      ['갈아 끼움(REPLACED)', watchRecord(1, { state: 'REPLACED' })],
+      ['다른 watchId', watchRecord(2)],
+      ['null', null],
+    ];
+    const watchKey = accountRecordKey(ACCOUNT_A, RECORD.guardianWatch);
+    for (const [name, next] of cases) {
+      let blocked = false;
+      const storage = throwingStorage((key) => blocked && key === watchKey);
+      const clock = { ms: T0 };
+      const store = makeStore({ storage, clock, fake: fakeFetch() });
+      signIn(store, clock);
+      assert.deepEqual(store.writeGuardianWatch(watchRecord(1)), { ok: true });
+      assert.deepEqual(store.writePatientPush(patient(1)), { ok: true });
+      const topics = [];
+      store.subscribe('*', (event) => topics.push(event.topic));
+
+      blocked = true;
+      assert.deepEqual(store.writeGuardianWatch(next), { ok: false, code: STORE_ERROR.STORAGE_FAILED }, name);
+      assert.equal(storage.getItem(patientKeyOf(ACCOUNT_A)), null, `${name}: 환자 기록은 지웠다`);
+      assert.equal(store.readPatientPush(), null, name);
+      assert.deepEqual(store.readGuardianWatch(), watchRecord(1), `${name}: 지켜보기는 그대로다`);
+      assert.deepEqual(topics, ['patientPush'], `${name}: 환자 기록 주제만 알린다`);
+    }
   });
 
   test('내 정보 지우기 뒤 접두사 아래에 patientPush 키가 없다', async () => {
