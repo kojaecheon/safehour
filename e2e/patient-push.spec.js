@@ -1,7 +1,7 @@
 // 서버 알림 환자 마감 알림 화면 테스트 (docs/superpowers/plans/2026-11-18-server-push-patient-device.md Task 8, 결정 21)
 //
 // - 설정 '서버 알림' 절의 '앱이 닫혀 있어도 마감 알림 받기' 항목(components/settings/PatientPushItem.js)의 켜기, 끄기, 끄는 중,
-//   스위치 꺼짐(쉬는 중), 아이폰 Safari 탭 안내와 서버 알림 끄기를 본다.
+//   스위치 꺼짐(쉬는 중), 아이폰 Safari 탭 안내와 서버 알림 끄기를 본다. 켜기 404(GONE)와 기기 알림 스위치 끄기도 본다.
 // - 첫 시험만 실제 서버의 꺼진 스위치를 보고, 나머지는 stubServerPush 대역(docs/contracts.md '서버 알림' 응답 모양, remind 포함)으로
 //   켜진 서버를 흉내 낸다. 브라우저 푸시는 stubPushApi 대역이다(PushManager.prototype 과 Notification 만 바꾸고 실행기
 //   lib/notify/guardianPush.js 는 진짜 pushManager 호출 자리를 탄다).
@@ -12,7 +12,7 @@
 //   같은 방식)으로 만들고, 연결 복귀는 context.setOffline(true → false)가 낸 online 이벤트로 만든다. 실행기는 online 이벤트와
 //   저장소 상태 바뀜에서 다시 맞추기를 돌고, 다시 맞추기가 끄는 중인 기록의 해지를 다시 보낸다.
 // - 화면 문구는 src/i18n 사전에서 읽는다(문구가 바뀌어도 시험이 따라간다).
-// - 모든 시험에서 화면에 '안전합니다'가 없고, 요청 URL 에 watchId·writeToken·구독 주소가 없다.
+// - 모든 시험에서 화면에 '안전합니다'가 없고(항목에는 safe·unsafe 도 없다), 요청 URL 에 watchId·writeToken·구독 주소가 없다.
 
 import crypto from 'node:crypto';
 import { test, expect } from './fixtures.js';
@@ -68,17 +68,29 @@ function onRecord(overrides = {}) {
   };
 }
 
-/** 컨텍스트가 실제로 낸 모든 요청(서비스 워커 요청 포함)을 { method, path, url, headers, postData } 로 모은다 */
+/**
+ * 컨텍스트가 실제로 낸 모든 요청(서비스 워커 요청 포함)을 { method, path, url, headers, postData, headersRead } 로 모은다.
+ * 머리글은 쿠키 머리글까지 주는 allHeaders 로 읽는다(headers()는 쿠키를 뺀다). 비동기라 headersRead 를 기다린 뒤 headers 를 본다
+ */
 function trackRequests(context) {
   const seen = [];
   context.on('request', (request) => {
-    seen.push({
+    const entry = {
       method: request.method(),
       path: new URL(request.url()).pathname,
       url: request.url(),
-      headers: JSON.stringify(request.headers()),
+      headers: '',
       postData: request.postData() ?? '',
-    });
+    };
+    entry.headersRead = request.allHeaders().then(
+      (all) => {
+        entry.headers = JSON.stringify(all);
+      },
+      () => {
+        entry.headers = JSON.stringify(request.headers());
+      },
+    );
+    seen.push(entry);
   });
   return seen;
 }
@@ -97,9 +109,14 @@ const SECRETS = [
   STUB_AUTH,
 ];
 
-/** 모든 시험의 끝: '안전합니다'가 없고, 요청 URL 에 식별 값·구독 주소가 없다 */
+/** 항목 안의 영어 병기 줄에도 안전 단정이 없다. 단어 경계라 상표 SafeHour(보관 줄이 늘 품는다)는 걸리지 않는다 */
+const SAFE_WORD = /\b(un)?safe\b/i;
+
+/** 모든 시험의 끝: '안전합니다'가 없고(항목에는 safe·unsafe 도 없다), 요청 URL 에 식별 값·구독 주소가 없다 */
 async function expectClean(page, seen) {
   await expect(page.locator('body')).not.toContainText('안전합니다');
+  // 항목이 숨은 시험도 있어 not.toContainText(없는 요소면 실패) 대신 금지어를 품은 항목이 0개인지 본다
+  await expect(item(page).filter({ hasText: SAFE_WORD })).toHaveCount(0);
   const leaks = seen.filter((r) => SECRETS.some((secret) => r.url.includes(secret))).map((r) => r.path);
   expect(leaks, '식별 값이나 구독 주소가 요청 URL 에 실렸다').toEqual([]);
 }
@@ -139,6 +156,7 @@ const blockedUnremind = (stub) => stub.blocked.filter((c) => c.method === 'DELET
 /**
  * 해지가 닿지 않게(대역이 요청을 끊는다) 항목 스위치를 끄고, 끄기 동작이 끝날 때까지 기다린다. 끄는 중 줄은 기록을 끄는 중으로 쓴
  * 순간(해지를 보내기 전)에 이미 보이므로, 끊긴 해지가 대역에 닿고 스위치 잠금(aria-disabled)이 풀린 뒤에 돌아온다.
+ * 끊긴 해지는 1건 이상이면 된다(다시 맞추기가 끄는 중인 기록의 해지를 한 번 더 보낼 수 있다).
  * 대역의 offline 은 켜 둔 채 돌아온다(부른 쪽이 끈다)
  */
 async function turnOffUnreachable(page, stub) {
@@ -147,7 +165,7 @@ async function turnOffUnreachable(page, stub) {
   await itemSwitch(page).click();
   await expect(itemSwitch(page)).not.toBeChecked();
   await expect(stateLines(page)).toContainText(ko('settings.patientPushOffPending'));
-  await expect.poll(() => blockedUnremind(stub).length).toBe(before + 1);
+  await expect.poll(() => blockedUnremind(stub).length).toBeGreaterThan(before);
   await expect(itemSwitch(page)).not.toHaveAttribute('aria-disabled', 'true');
 }
 
@@ -172,6 +190,7 @@ test.describe('서버 알림 환자 마감 알림 (결정 21)', () => {
     const { seen } = await openSettings(page, { server: null });
     expect((await (await configReply).json()).enabled).toBe(false);
     await expect(section(page)).toContainText(ko('settings.serverPushPaused'));
+    // 0건 단언 앞 기다림: 바로 앞이 이동(goto)이라 이 문서의 networkidle 을 기다린다. 이미 도달한 상태면 바로 풀린다
     await page.waitForLoadState('networkidle');
 
     await expect(item(page)).toHaveCount(0);
@@ -192,6 +211,8 @@ test.describe('서버 알림 환자 마감 알림 (결정 21)', () => {
     await expect(item(page)).toContainText(ko('settings.patientPushStored'));
     await expect(item(page)).toContainText(ko('conditions.consentLegalReview'));
     await expect(item(page)).toContainText(ko('settings.patientPushNoGuarantee'));
+    // 보관 줄은 상표 SafeHour 를 품는다. 끝의 safe 금지어 검사가 이 상표를 건너뛰는지 함께 본다
+    await expect(item(page)).toContainText('SafeHour');
 
     const post = await turnOnPatient(page, stub);
     expect(Object.keys(post.body).sort()).toEqual(['lang', 'subscription', 'watchId', 'writeToken']);
@@ -254,7 +275,10 @@ test.describe('서버 알림 환자 마감 알림 (결정 21)', () => {
     await expect(item(page).getByText(ko('settings.patientPushOffPending'), { exact: true })).toHaveCount(1);
     expect(await readRecord(page, 'patientPush')).toMatchObject({ watchId: WATCH_FIXTURE.watchId, pendingOff: true });
     expect(stub.sent('DELETE', REMIND)).toHaveLength(1);
-    expect(blockedUnremind(stub).map((c) => c.body)).toEqual([{ ...WATCH_FIXTURE }]);
+    // 끊긴 해지는 1건 이상(다시 맞추기가 한 번 더 보낼 수 있다)이고 모두 지켜보기의 { watchId, writeToken } 이다
+    const unreached = blockedUnremind(stub);
+    expect(unreached.length).toBeGreaterThanOrEqual(1);
+    for (const call of unreached) expect(call.body).toEqual({ ...WATCH_FIXTURE });
 
     // 연결이 끊긴 동안은 보기 전용이라 스위치가 막히고 끄는 중 줄은 그대로다
     await context.setOffline(true);
@@ -279,7 +303,7 @@ test.describe('서버 알림 환자 마감 알림 (결정 21)', () => {
     await expectClean(page, seen);
   });
 
-  test('설정에서 서버 알림을 끄면 마감 알림 항목이 사라지고 DELETE /api/watch 하나만 간다', async ({ page }) => {
+  test('설정에서 서버 알림을 끄면 마감 알림 항목이 사라지고 DELETE /api/watch 하나만 가며 브라우저 구독은 남는다', async ({ page }) => {
     const { stub, seen } = await openSettings(page);
     await turnOnPatient(page, stub);
     // 지켜보기 마감 올리기가 끝난 뒤부터 센다
@@ -302,10 +326,18 @@ test.describe('서버 알림 환자 마감 알림 (결정 21)', () => {
     // 끈 뒤 저장소 알림으로 도는 다시 맞추기와 다음 실행(새로 고침)도 해지를 따로 보내지 않는다
     await page.reload();
     await expect(section(page).getByRole('heading', { name: ko('settings.serverPushTitle'), exact: true })).toBeVisible();
+    // 0건 단언 앞 기다림: 바로 앞이 이동(reload)이라 이 문서의 networkidle 을 기다린다. 이미 도달한 상태면 바로 풀린다
     await page.waitForLoadState('networkidle');
     await expect(item(page)).toHaveCount(0);
     expect(watchRequestsOf(seen, from)).toEqual(['DELETE /api/watch']);
     expect(stub.sent('DELETE', REMIND)).toEqual([]);
+    // 지켜보기를 지우는 길은 브라우저 구독을 지우지 않는다(정한 값 19: 그 주소로 오는 푸시가 없고 다음 켜기의 구독 고르기가 정리한다)
+    expect(await opsOf(page, 'unsubscribe')).toEqual([]);
+    const browserSub = await page.evaluate(async () => {
+      const registration = await navigator.serviceWorker.ready;
+      return (await registration.pushManager.getSubscription())?.endpoint ?? null;
+    });
+    expect(browserSub, '서버 알림을 끈 뒤에도 브라우저 구독은 남아야 한다').toBe(STUB_PUSH_ENDPOINT);
     await expectClean(page, seen);
   });
 
@@ -323,6 +355,7 @@ test.describe('서버 알림 환자 마감 알림 (결정 21)', () => {
     await expect(itemSwitch(page)).toBeChecked();
     await expect(itemSwitch(page)).toBeEnabled();
     await expect(item(page).getByRole('button')).toHaveCount(0);
+    // 다시 구독하지 않는다는 단언 앞 기다림: 바로 앞이 이동(reload)이라 이 문서의 networkidle 을 기다린다. 이미 도달한 상태면 바로 풀린다
     await page.waitForLoadState('networkidle');
     // 스위치가 꺼진 동안 다시 구독하지 않는다
     expect(stub.sent('POST', REMIND)).toHaveLength(1);
@@ -338,6 +371,51 @@ test.describe('서버 알림 환자 마감 알림 (결정 21)', () => {
     await expectClean(page, seen);
   });
 
+  test('켜기 POST 가 404 면 GONE 실패 줄(role="alert")이 보이고 기록을 쓰지 않으며, 그 화면에 접근성 위반이 없다', async ({ page }) => {
+    const { stub, seen } = await openSettings(page, { server: { remind: 404 } });
+    await itemSwitch(page).click();
+    await expect(item(page).getByRole('alert')).toContainText(ko('settings.patientPushGone'));
+    await expect(item(page).getByText(ko('settings.patientPushGone'), { exact: true })).toHaveCount(1);
+    await expect(itemSwitch(page)).not.toBeChecked();
+    await expect(itemSwitch(page)).toBeEnabled();
+    await expect(stateLines(page)).not.toContainText(ko('settings.patientPushOn'));
+    expect(stub.sent('POST', REMIND)).toHaveLength(1);
+    // 404 는 서버에 환자 구독이 없다는 뜻이라 기록을 쓰지 않고 해지도 보내지 않는다. 받아들여지지 않은 브라우저 구독은 지운다
+    expect(await readRecord(page, 'patientPush')).toBeNull();
+    expect(stub.sent('DELETE', REMIND)).toEqual([]);
+    expect((await pushCalls(page)).map((call) => call.op)).toEqual(['subscribe', 'unsubscribe']);
+
+    // 실패 줄(role="alert", 경고 아이콘)이 보이는 상태의 접근성
+    await expectAccessible(page, '켜기 실패 줄(GONE)');
+    await expectClean(page, seen);
+  });
+
+  test('켜진 뒤 기기 알림 스위치를 끄면 항목이 켜짐으로 그려지지 않고 다시 맞추기가 해지를 보내 기록을 지운다(정한 값 12·18)', async ({ page }) => {
+    const { stub, seen } = await openSettings(page);
+    await turnOnPatient(page, stub);
+    await expect(deviceSwitch(page)).toBeChecked();
+
+    // 기기 알림 스위치는 prefs 를 쓴다. 실행기는 prefs 저장소 알림(실행기 자신의 쓰기가 아님)에서 다시 맞추기를 돈다
+    await deviceSwitch(page).click();
+    await expect(deviceSwitch(page)).not.toBeChecked();
+    expect((await readRecord(page, 'prefs')).notifications).toBe(false);
+    await expect(itemSwitch(page)).not.toBeChecked();
+    await expect(stateLines(page)).not.toContainText(ko('settings.patientPushOn'));
+
+    // 다시 맞추기가 끈다: 해지 1건 이상(모두 지켜보기의 { watchId, writeToken }), 기록 삭제, 마지막 사용자라 브라우저 구독도 지운다
+    await expect.poll(() => stub.sent('DELETE', REMIND).length).toBeGreaterThanOrEqual(1);
+    for (const call of stub.sent('DELETE', REMIND)) expect(call.body).toEqual({ ...WATCH_FIXTURE });
+    await expect.poll(() => readRecord(page, 'patientPush')).toBeNull();
+    await expect.poll(async () => (await opsOf(page, 'unsubscribe')).length).toBe(1);
+    await expect(itemSwitch(page)).not.toBeChecked();
+    await expect(itemSwitch(page)).toBeEnabled();
+    // 권한은 그대로라 권한 잃음 줄은 없고, 다시 켜지 않는다
+    await expect(item(page)).not.toContainText(ko('settings.patientPushPermissionLost'));
+    expect(stub.sent('POST', REMIND)).toHaveLength(1);
+    expect(await opsOf(page, 'subscribe')).toHaveLength(1);
+    await expectClean(page, seen);
+  });
+
   test('아이폰 Safari 탭 흉내: 설치 안내 네 단계가 보이고 스위치가 없다', async ({ page }) => {
     // A-3 과 같은 흉내: PushManager 가 없고 navigator.standalone 이 거짓이다(지원 판별은 사용자 에이전트를 읽지 않는다)
     const { stub, seen } = await openSettings(page, { push: { ios: 'tab' } });
@@ -348,6 +426,7 @@ test.describe('서버 알림 환자 마감 알림 (결정 21)', () => {
     // 동의 줄과 도착 비보장 줄은 그대로 있다
     await expect(item(page)).toContainText(ko('settings.patientPushStored'));
     await expect(item(page)).toContainText(ko('settings.patientPushNoGuarantee'));
+    // 0건 단언 앞 기다림: 바로 앞이 이동(goto)이라 이 문서의 networkidle 을 기다린다. 이미 도달한 상태면 바로 풀린다
     await page.waitForLoadState('networkidle');
     expect(stub.sent('POST', REMIND)).toEqual([]);
     expect(seen.filter((r) => r.path === REMIND)).toEqual([]);
@@ -355,27 +434,52 @@ test.describe('서버 알림 환자 마감 알림 (결정 21)', () => {
     await expectClean(page, seen);
   });
 
-  test('요청 본문 밖(URL, 콘솔)에 watchId·writeToken·endpoint 가 없다', async ({ page, context }) => {
+  test('요청 본문 밖(URL, 머리글, 콘솔, 화면 본문)에 watchId·writeToken·endpoint 가 없다', async ({ page, context }) => {
     const logs = [];
-    context.on('console', (message) => logs.push(message.text()));
+    /** 콘솔 인자를 값으로 읽는 약속들(단언 전에 기다린다) */
+    const argReads = [];
+    context.on('console', (message) => {
+      logs.push(message.text());
+      // text()는 객체 인자를 JSHandle@object 로 줄인다. 인자마다 값으로 읽어 함께 본다(문서가 바뀌어 못 읽으면 넘어간다)
+      for (const arg of message.args()) {
+        argReads.push(
+          arg
+            .jsonValue()
+            .then((value) => logs.push(typeof value === 'string' ? value : String(JSON.stringify(value))))
+            .catch(() => {}),
+        );
+      }
+    });
     page.on('pageerror', (error) => logs.push(String(error?.stack ?? error)));
+    /** 화면 본문(보이는 글과 HTML 속성)에 SECRETS 가 없다 */
+    const expectOffScreen = async (where) => {
+      const screen = [await page.locator('body').innerText(), await page.content()];
+      const shown = SECRETS.filter((secret) => screen.some((text) => text.includes(secret)));
+      expect(shown, `${where}: 식별 값이 화면 본문에 보였다`).toEqual([]);
+    };
     const { stub, seen } = await openSettings(page);
 
     // 켜기, 끄기, 다시 켜기, 다시 맞추기(새로 고침), 해지가 끊긴 끄기와 다시 보내기를 한 번씩 지난다
     await turnOnPatient(page, stub);
+    await expectOffScreen('받는 중(ON)');
     await itemSwitch(page).click();
     await expect(item(page)).toContainText(ko('settings.patientPushOffDone'));
     await turnOnPatient(page, stub);
     await page.reload();
     await expect(itemSwitch(page)).toBeChecked();
+    // 끄기 전 기다림: 바로 앞이 이동(reload)이라 이 문서의 networkidle(다시 맞추기 요청 끝)을 기다린다. 이미 도달한 상태면 바로 풀린다
     await page.waitForLoadState('networkidle');
     await turnOffUnreachable(page, stub);
+    await expectOffScreen('끄는 중(OFF_PENDING)');
     stub.set({ offline: false });
     await context.setOffline(true);
     await context.setOffline(false);
     await expect.poll(() => readRecord(page, 'patientPush')).toBeNull();
     expect(stub.sent('POST', REMIND)).toHaveLength(2);
     expect(stub.sent('DELETE', REMIND)).toHaveLength(2);
+    await expectOffScreen('끈 뒤');
+    await Promise.all(seen.map((r) => r.headersRead));
+    await Promise.all(argReads);
 
     // 쓰기 토큰은 /api/watch* 요청 본문으로만, 구독 주소는 환자 구독 요청 본문으로만 갔다
     const withToken = seen.filter((r) => r.postData.includes(WATCH_FIXTURE.writeToken));
@@ -383,7 +487,7 @@ test.describe('서버 알림 환자 마감 알림 (결정 21)', () => {
     expect(withToken.filter((r) => !isWatchPath(r.path)).map((r) => r.path)).toEqual([]);
     const withEndpoint = seen.filter((r) => r.postData.includes(STUB_PUSH_ENDPOINT)).map((r) => `${r.method} ${r.path}`);
     expect(withEndpoint).toEqual([`POST ${REMIND}`, `POST ${REMIND}`]);
-    // 요청 URL·머리글과 콘솔에는 없다
+    // 요청 URL·머리글(쿠키 포함)과 콘솔(글과 인자 값)에는 없다
     const inUrlOrHeaders = seen.filter((r) => SECRETS.some((secret) => r.url.includes(secret) || r.headers.includes(secret)));
     expect(inUrlOrHeaders.map((r) => `${r.method} ${r.path}`), '식별 값이 요청 URL 이나 머리글에 실렸다').toEqual([]);
     const inConsole = logs.filter((line) => SECRETS.some((secret) => line.includes(secret)));
