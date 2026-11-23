@@ -70,7 +70,7 @@
 9. [정한 값][운영자 4, 5] 실행: `processDue`에 역할 값을 더한다. 환자 줄은 보호자 판정표와 같은 순서, 같은 걸림 지움 규칙이고 바뀌는 것은 넷이다: 일찍 온 예약 기준이 `마감 - 30초`, 구독 없음은 환자 구독 키를 본다, 권리와 표시는 `n:`·`r:`, 보낸 뒤 복귀 확인 알림(`pushConfirmedOnce`)을 보내지 않는다. 보낼 조건은 운영자 결정 5 그대로다: 스위치 켜짐, 지켜보기와 환자 구독이 있음, 시각이 아직 마감 목록에 있음, 확인 없음, 그날 함께 있음 아님, 지금 < 마감 + `returnPassedGraceMin`(60분). 보낼 권리는 `HSETNX n:` 하나로 한 번만 얻는다. 기록 경로는 `watch.due.patient`다.
 10. [정한 값][운영자 6] 문구 `notifications.serverPatientReminder`(safety 블록, ja·zh 검수 전):
     - ko: `복귀 마감 {time}이에요. 돌아왔다면 앱을 열어 '돌아왔어요'를 눌러 주세요`
-    - en: `It's your {time} return time. If you're back, open the app and tap 'I’m back'`
+    - en: `It's your {time} return time. If you're back, open the app and tap “I’m back”`
     - ja: `戻り期限の{time}です。戻っていたらアプリを開いて「戻りました」を押してください`
     - zh: `现在是{time}返回截止时间。如果已返回，请打开应用并点按“我已返回”`
     버튼 이름은 `return.back`의 네 언어와 같다. 제목은 `NOTIFY_TITLE_KEY`. 본문은 `{ title, body, url: '/today', tag: 'sh-back-<날짜>-<HH:MM>' }`. 언어는 `safetyPair(lang, reviewed).primary`(검수 스위치가 꺼진 ja·zh는 영어).
