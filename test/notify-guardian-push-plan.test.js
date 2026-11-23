@@ -9,6 +9,10 @@
 //   - 설정 키를 모르면(설정 꺼짐, 못 읽음) 끄기만 정하고 다시 POST·renewNeeded 를 정하지 않는다
 //   - MOVED(상태의 active 거짓)인 구독은 언어·해시가 바뀌어도 다시 POST 하지 않고 renewNeeded 에서도 뺀다(끄기는 그대로)
 //   - statusTimes 는 오늘 남은 마감마다 60초 전과 마감 + (유예 + 1)분이고, 지난 시각은 뺀다
+//   - 환자 마감 알림 기록(planPatientReconcile, docs/superpowers/plans/2026-11-18-server-push-patient-device.md 정한 값 18):
+//     끄는 중이면 설정·브라우저 없이 해지를 다시 보낸다(UNREMIND). 기기 스위치가 꺼졌거나 권한이 granted 가 아니면 끈다(OFF).
+//     설정·브라우저를 읽은 뒤에는 해시나 언어가 다르면 같은 브라우저 구독으로 다시 POST(REPOST), 키가 다르거나 브라우저 구독이
+//     없으면 renewNeeded 이고 다시 POST 하지 않는다(저절로 구독하지 않는다). 켜진 같은 지켜보기가 아니면 다시 POST 하지 않는다
 //
 // 순수 함수다. 시각은 +09:00 오프셋으로 만든다(시간대 무관).
 
@@ -16,9 +20,11 @@ import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  PATIENT_ACTION,
   STATUS_BEFORE_MS,
   liveWatchIdsOf,
   movedWatchIdsOf,
+  planPatientReconcile,
   planReconcile,
   statusTimes,
   todayDeadlinesOf,
@@ -161,6 +167,89 @@ describe('planReconcile', () => {
       repost: [W1],
       renewNeeded: false,
     });
+  });
+});
+
+describe('planPatientReconcile', () => {
+  const WP = 'W000000000000000000009';
+  /** 이 계정의 환자 마감 알림 기록(켜짐) */
+  const patient = (overrides = {}) => ({ watchId: WP, lang: 'ko', endpointHash: HASH, vapidKey: KEY, pendingOff: false, ...overrides });
+  /** 같은 계정의 지켜보기(plan 은 watchId 와 state 만 본다) */
+  const watch = (overrides = {}) => ({ watchId: WP, writeToken: `T${'0'.repeat(42)}`, state: 'ON', ...overrides });
+  const input = (overrides = {}) => ({
+    record: patient(),
+    watch: watch(),
+    mainOn: true,
+    permission: 'granted',
+    browser: { endpointHash: HASH, vapidKey: KEY },
+    configKey: KEY,
+    lang: 'ko',
+    ...overrides,
+  });
+  const NONE = Object.freeze({ action: PATIENT_ACTION.NONE, renewNeeded: false });
+
+  test('planPatientReconcile: 기록이 없으면 NONE', () => {
+    assert.deepEqual(PATIENT_ACTION, { NONE: 'NONE', UNREMIND: 'UNREMIND', OFF: 'OFF', REPOST: 'REPOST' });
+    assert.deepEqual(planPatientReconcile(input({ record: null })), NONE);
+    assert.deepEqual(planPatientReconcile(input({ record: undefined, browser: null })), NONE);
+    // 기록이 없으면 스위치가 꺼졌거나 브라우저 구독이 없어도 할 일이 없다
+    assert.deepEqual(planPatientReconcile(input({ record: null, mainOn: false, browser: { endpointHash: null } })), NONE);
+    assert.deepEqual(planPatientReconcile(), NONE);
+    // 모두 맞으면 할 일이 없다
+    assert.deepEqual(planPatientReconcile(input()), NONE);
+    assert.deepEqual(planPatientReconcile(input({ browser: { endpointHash: HASH } })), NONE, '브라우저 구독의 키를 읽을 수 없어도 맞다');
+  });
+
+  test('planPatientReconcile: 끄는 중이면 설정·브라우저 없이 UNREMIND', () => {
+    const off = patient({ pendingOff: true });
+    const unremind = { action: PATIENT_ACTION.UNREMIND, renewNeeded: false };
+    assert.deepEqual(planPatientReconcile(input({ record: off, browser: null, configKey: null })), unremind);
+    // 스위치(설정 꺼짐), 기기 알림 스위치, 권한, 지켜보기와 무관하다
+    assert.deepEqual(planPatientReconcile(input({ record: off, mainOn: false, permission: 'denied' })), unremind);
+    assert.deepEqual(planPatientReconcile(input({ record: off, watch: null })), unremind);
+    assert.deepEqual(planPatientReconcile(input({ record: off, configKey: NEW_KEY, browser: { endpointHash: null } })), unremind);
+  });
+
+  test('planPatientReconcile: 기기 스위치 꺼짐이나 권한 없음이면 OFF', () => {
+    const off = { action: PATIENT_ACTION.OFF, renewNeeded: false };
+    assert.deepEqual(planPatientReconcile(input({ mainOn: false, browser: null, configKey: null })), off);
+    for (const permission of ['default', 'denied', null, undefined]) {
+      assert.deepEqual(planPatientReconcile(input({ permission, browser: null, configKey: null })), off, String(permission));
+      // 설정과 브라우저를 읽은 뒤에도 끄기다(다시 POST 나 다시 켜기가 아니다)
+      assert.deepEqual(planPatientReconcile(input({ permission, configKey: NEW_KEY, browser: { endpointHash: OTHER_HASH } })), off);
+    }
+    // 지켜보기가 없어도 끈다(실행기가 기록만 지운다)
+    assert.deepEqual(planPatientReconcile(input({ mainOn: false, watch: null, browser: null })), off);
+  });
+
+  test('planPatientReconcile: 해시 다름이나 언어 다름이면 REPOST, 키 다름이나 브라우저 구독 없음이면 renewNeeded', () => {
+    const repost = { action: PATIENT_ACTION.REPOST, renewNeeded: false };
+    const renew = { action: PATIENT_ACTION.NONE, renewNeeded: true };
+    assert.deepEqual(planPatientReconcile(input({ browser: { endpointHash: OTHER_HASH, vapidKey: KEY } })), repost);
+    assert.deepEqual(planPatientReconcile(input({ browser: { endpointHash: OTHER_HASH } })), repost, '키를 읽을 수 없으면 해시만 본다');
+    assert.deepEqual(planPatientReconcile(input({ lang: 'en' })), repost);
+    assert.deepEqual(planPatientReconcile(input({ record: patient({ lang: 'ja' }) })), repost);
+    // 모르는 언어로는 다시 POST 하지 않는다
+    assert.deepEqual(planPatientReconcile(input({ lang: 'fr' })), NONE);
+
+    // 설정 키가 기록과 다르다: 해시가 달라도 다시 POST 하지 않는다(옛 키의 브라우저 구독으로는 푸시가 닿지 않는다)
+    assert.deepEqual(planPatientReconcile(input({ configKey: NEW_KEY, browser: { endpointHash: OTHER_HASH } })), renew);
+    // 브라우저 구독의 키를 읽을 수 있고 설정과 다르다
+    assert.deepEqual(planPatientReconcile(input({ browser: { endpointHash: HASH, vapidKey: NEW_KEY } })), renew);
+    // 브라우저 구독이 없다
+    assert.deepEqual(planPatientReconcile(input({ browser: { endpointHash: null } })), renew);
+    assert.deepEqual(planPatientReconcile(input({ browser: { endpointHash: null }, lang: 'en' })), renew);
+
+    // 설정·브라우저를 읽기 전(browser null)이거나 설정 키를 모르면(꺼짐, 못 읽음) 정하지 않는다
+    assert.deepEqual(planPatientReconcile(input({ browser: null, lang: 'en' })), NONE);
+    assert.deepEqual(planPatientReconcile(input({ configKey: null, browser: { endpointHash: null } })), NONE);
+    assert.deepEqual(planPatientReconcile(input({ configKey: '', browser: { endpointHash: OTHER_HASH } })), NONE);
+
+    // 켜진 같은 지켜보기가 아니면(저장소가 지키지만) 다시 POST 도 다시 켜기도 아니다
+    for (const other of [null, watch({ state: 'REPLACED' }), watch({ watchId: 'W000000000000000000008' })]) {
+      assert.deepEqual(planPatientReconcile(input({ watch: other, browser: { endpointHash: OTHER_HASH } })), NONE);
+      assert.deepEqual(planPatientReconcile(input({ watch: other, browser: { endpointHash: null } })), NONE);
+    }
   });
 });
 
