@@ -914,7 +914,8 @@ describe('부품 경계 (components/AGENTS.md, 시안 보드 경계와 같은 �
     walk(dir);
     walk(join(ROOT, 'app'));
     const users = files
-      .filter((file) => /\buseGuardianPush\b/.test(readFileSync(file, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')))
+      // 훅을 부르는 곳(이름 뒤 여는 괄호)을 센다. 같은 모듈에서 usePatientPush 만 불러오는 import 경로('…/useGuardianPush.js')는 세지 않는다
+      .filter((file) => /\buseGuardianPush\s*\(/.test(readFileSync(file, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')))
       .map((file) => file.slice(ROOT.length + 1));
     assert.deepEqual(users, ['components/guardian/GuardianPushItem.js']);
   });

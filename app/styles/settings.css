@@ -176,6 +176,77 @@
   display: grid;
   gap: var(--space-2);
 }
+/* 앱이 닫혀 있어도 마감 알림 받기 (계획 2026-11-18 Task 7): 서버 알림 상태 줄 아래, 위에 반복 항목 구분선.
+   스위치 줄은 기기 알림과 같은 .toggle-row(52px)이고 버튼은 공용 .btn(44px 이상)이다 */
+.settings-patient-push {
+  margin: var(--space-3) 0;
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--line);
+}
+/* 칸 사이 8. 비어 있는 결과 칸(role=status·alert, 늘 있어야 바뀜을 읽어 준다)은 자리를 차지하지 않는다 */
+.settings-patient-push > * + * {
+  margin-top: var(--space-2);
+}
+.settings-patient-push > .settings-patient-push-result:empty {
+  margin-top: 0;
+}
+/* 켤 수 없는 상태의 이름: 스위치 줄 라벨과 같은 글자 */
+.settings-patient-push-heading {
+  padding: var(--space-2) 0;
+  font-size: var(--text-body);
+  font-weight: var(--weight-medium);
+  color: var(--ink);
+}
+.settings-patient-push-lines {
+  display: grid;
+  gap: var(--space-2);
+}
+.settings-patient-push-lines p,
+.settings-patient-push-steps,
+.settings-patient-push-result p {
+  color: var(--ink);
+  font-size: var(--text-body);
+  line-height: var(--lh-body);
+}
+/* 아이폰 네 단계: 번호 목록 */
+.settings-patient-push-steps {
+  display: grid;
+  gap: var(--space-2);
+  padding-left: var(--space-5);
+  list-style: decimal;
+}
+.settings-patient-push-result {
+  font-weight: var(--weight-medium);
+}
+/* 실패 줄: 경고 아이콘 + 문장(색만으로 뜻을 나누지 않는다) */
+.settings-patient-push-result.is-alert:not(:empty) {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: var(--space-2);
+  align-items: start;
+}
+.settings-patient-push-result-icon {
+  display: inline-grid;
+  place-items: center;
+  height: var(--lh-body);
+  color: var(--emergency);
+}
+.settings-patient-push-result-text {
+  min-width: 0;
+}
+.settings-patient-push-consent {
+  display: grid;
+  gap: var(--space-1);
+}
+.settings-patient-push-consent p {
+  color: var(--ink-soft);
+  font-size: var(--text-body);
+  line-height: var(--lh-body);
+}
+/* 안전 문구 한 줄의 두 언어 묶음끼리는 12 띄운다 */
+.settings-patient-push .settings-pair + .settings-pair {
+  margin-top: var(--space-3);
+}
 /* 알림 안내 (SEED Callout, 설계서 5.6): 모양(띠 없는 회색 면 · 모서리 10 · 안쪽 14/16, 앞 20px info 아이콘)은
    ui.css 의 공용 .ui-callout.has-icon. 여기에는 위 여백만 둔다. 두 언어 병기 */
 .settings-disclosure {

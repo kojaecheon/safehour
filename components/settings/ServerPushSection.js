@@ -16,6 +16,8 @@
 // - 보기 전용이면 두 버튼을 막고 다른 절과 같은 안내 줄(settings.offlineNote·settings.readOnlyNote)을 보인다.
 // - 누른 버튼이 사라져도 포커스를 잃지 않게 결과 줄로 옮긴다.
 // - watchId·쓰기 토큰을 화면에 보이거나 기록하지 않는다.
+// - 상태 줄 아래에 '앱이 닫혀 있어도 마감 알림 받기' 항목(PatientPushItem, 계획 2026-11-18 Task 7)을 둔다. 보일지는 항목이 정하고,
+//   이 절의 확인 시트가 열려 있으면 inert 로 막는다. 절이 숨거나 결과 줄만 남은 동안에는 그리지 않는다.
 
 import { useEffect, useRef, useState } from 'react';
 import { getWatchSync } from '@/lib/trip/client.js';
@@ -23,6 +25,7 @@ import { useGuardianWatch, useServerPushConfig } from '@/lib/trip/useWatch.js';
 import { useLang } from '../LanguageProvider.js';
 import { Button, Sheet } from '../ui/index.js';
 import PairText from './PairText.js';
+import PatientPushItem from './PatientPushItem.js';
 import {
   runServerPushAction,
   serverPushOpenSheet,
@@ -108,6 +111,15 @@ export default function ServerPushSection({ status, showReadOnly, noteKey, inert
     <section className="ui-block settings-section settings-push" aria-labelledby="settings-push-title" inert={inert}>
       <h2 id="settings-push-title">{t('settings.serverPushTitle')}</h2>
       {view.visible && (view.statePair ? <PairText k={view.stateKey} className="settings-text" /> : <p className="settings-text">{t(view.stateKey)}</p>)}
+      {view.visible && (
+        <PatientPushItem
+          status={status}
+          enabled={config.enabled}
+          checked={config.checked}
+          watchState={watch.state}
+          inert={openSheet !== null}
+        />
+      )}
       {view.visible && (
         <div className="settings-push-actions">
           {exists && (
