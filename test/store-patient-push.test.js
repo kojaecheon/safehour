@@ -14,12 +14,17 @@
 //   - writeGuardianWatch 가 null, 다른 쓰기 토큰, 다른 watchId, ON 이 아닌 상태를 쓰면 patientPush 를 같은 동기 구간에 지운다
 //     (지켜보기 주제를 알릴 때 이미 없다). 지켜보기 쓰기가 저장소 실패로 실패해도 지운다. 같은 토큰으로 다시 쓰면 남긴다
 //   - 계정이 다르면 섞이지 않는다
+//   - '켜진 환자 기록' 판정은 isPatientPushOn 하나다. 알림 실행기의 sharedBackTag, 실행기의 켜짐·마지막 사용자 판단·구독 고르기,
+//     저장소의 다른 계정 확인이 모두 이 함수를 쓰고, 자리마다 다른 것(지켜보기를 보는가)은 인자로 드러난다(전체 검토 b)
 //
 // 저장소는 메모리, 시계와 fetch 는 주입한다. 외부 호출은 없다.
 
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { createECDH, createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import {
   DEVICE_KEY,
@@ -31,11 +36,13 @@ import {
   accountRecordKey,
   createMemoryStorage,
   createStore,
+  isPatientPushOn,
   normalizePatientPush,
 } from '../lib/store/index.js';
 import { WATCH_PATHS } from '../src/guardian/watchRequests.js';
 import { makeStay } from './stay-fixtures.js';
 
+const ROOT = join(fileURLToPath(new URL('.', import.meta.url)), '..');
 const ACCOUNT_A = 'acct_patient_push_a_0001';
 const ACCOUNT_B = 'acct_patient_push_b_0002';
 const HOUR = 3600_000;
@@ -528,5 +535,36 @@ describe('지켜보기 수명을 따라 지움', () => {
     assert.deepEqual(events, [{ topic: 'patientPush', accountKey: ACCOUNT_B }]);
     signIn(store, clock, ACCOUNT_A);
     assert.deepEqual(store.readPatientPush(), patient(1));
+  });
+});
+
+describe("'켜진 환자 기록' 판정 isPatientPushOn (전체 검토 b)", () => {
+  test('지켜보기를 넘기면 끄는 중이 아니고 그 지켜보기가 ON 이며 watchId 가 같을 때만 참이다(알림 칸 태그 공유, 켜짐 표시)', () => {
+    const watch = watchRecord(1);
+    assert.equal(isPatientPushOn(patient(1), { watch }), true);
+    assert.equal(isPatientPushOn(patient(1, { pendingOff: true }), { watch }), false, '끄는 중');
+    assert.equal(isPatientPushOn(patient(1), { watch: watchRecord(2) }), false, '다른 watchId');
+    for (const state of ['REPLACED', 'NONE']) assert.equal(isPatientPushOn(patient(1), { watch: watchRecord(1, { state }) }), false, state);
+    for (const missing of [null, undefined]) assert.equal(isPatientPushOn(patient(1), { watch: missing }), false, String(missing));
+    assert.equal(isPatientPushOn(patient(1)), false, '지켜보기를 넘기지 않으면 엄한 쪽(거짓)이다');
+    for (const broken of [null, undefined, 'x', [], {}]) assert.equal(isPatientPushOn(broken, { watch }), false, JSON.stringify(broken));
+    // 형식이 틀린 watchId 는 같아도 붙지 않는다(실행기의 isOnWatch 와 같다)
+    assert.equal(isPatientPushOn(patient(1, { watchId: 'short' }), { watch: watchRecord(1, { watchId: 'short' }) }), false);
+  });
+
+  test('ignoreWatch 면 지켜보기를 보지 않고 끄는 중이 아닌가만 본다(브라우저 구독의 사용자 판단)', () => {
+    assert.equal(isPatientPushOn(patient(1), { ignoreWatch: true }), true);
+    assert.equal(isPatientPushOn(patient(1), { ignoreWatch: true, watch: watchRecord(2) }), true, '지켜보기가 달라도 센다');
+    assert.equal(isPatientPushOn(patient(1, { pendingOff: true }), { ignoreWatch: true }), false);
+    assert.equal(isPatientPushOn(patient(1, { pendingOff: undefined }), { ignoreWatch: true }), false, '불리언 거짓일 때만 켜짐');
+    assert.equal(isPatientPushOn(null, { ignoreWatch: true }), false);
+  });
+
+  test('알림 실행기, 구독 실행기, 저장소가 따로 판정하지 않고 같은 함수를 쓴다', () => {
+    for (const file of ['lib/notify/runtime.js', 'lib/notify/guardianPush.js', 'lib/store/store.js']) {
+      const source = readFileSync(join(ROOT, file), 'utf8');
+      assert.match(source, /\bisPatientPushOn\(/, `${file} 이 isPatientPushOn 을 부른다`);
+      assert.doesNotMatch(source, /pendingOff\s*[!=]==\s*false/, `${file} 에 따로 된 켜짐 판정이 없다`);
+    }
   });
 });

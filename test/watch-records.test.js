@@ -29,6 +29,7 @@ import {
   readSub,
   writeSub,
   deleteSub,
+  deleteSubIfId,
   addOwnerWatch,
   ownerWatchKeys,
   indexMembers,
@@ -847,6 +848,41 @@ test('writeSub role patient 는 보호자 구독을 건드리지 않고, deleteS
   assert.deepEqual(commands.slice(mark), [['DEL', ctx.keys.sub(watchKey)]]);
   assert.equal(await readSub(ctx, watchKey), null);
   assert.deepEqual(await readSub(ctx, watchKey, { role: SUB_ROLE.PATIENT }), patient);
+});
+
+test('deleteSubIfId 는 그 역할의 저장된 구독 subId 가 같을 때만 지운다(읽기 한 exec, 지우기 한 exec)', async () => {
+  const ctx = testCtx();
+  const { watchKey, record } = await seedWatch(ctx);
+  const guardian = guardianSub();
+  const patient = patientSub();
+  await writeSub(ctx, watchKey, guardian, record.expiresOn);
+  await writeSub(ctx, watchKey, patient, record.expiresOn, { role: SUB_ROLE.PATIENT });
+  const batches = recordBatches(ctx);
+
+  // 다른 subId 면 지우지 않는다(그 사이 새 구독이 들어왔다). 읽기만 한다
+  assert.equal(await deleteSubIfId(ctx, watchKey, guardian.subId, { role: SUB_ROLE.PATIENT }), false);
+  assert.deepEqual(batches, [[['GET', ctx.keys.patientSub(watchKey)]]]);
+  assert.deepEqual(await readSub(ctx, watchKey, { role: SUB_ROLE.PATIENT }), patient);
+
+  // 같은 subId 면 그 역할의 구독만 지운다
+  batches.length = 0;
+  assert.equal(await deleteSubIfId(ctx, watchKey, patient.subId, { role: SUB_ROLE.PATIENT }), true);
+  assert.deepEqual(batches, [[['GET', ctx.keys.patientSub(watchKey)]], [['DEL', ctx.keys.patientSub(watchKey)]]]);
+  assert.equal(await readSub(ctx, watchKey, { role: SUB_ROLE.PATIENT }), null);
+  assert.deepEqual(await readSub(ctx, watchKey), guardian);
+
+  // 역할이 없으면 보호자다. 구독이 없거나 깨졌으면 지우지 않는다
+  assert.equal(await deleteSubIfId(ctx, watchKey, patient.subId), false);
+  assert.equal(await deleteSubIfId(ctx, watchKey, guardian.subId), true);
+  assert.equal(await readSub(ctx, watchKey), null);
+  assert.equal(await deleteSubIfId(ctx, watchKey, guardian.subId), false);
+  await ctx.kv.exec([['SET', ctx.keys.patientSub(watchKey), 'not json']]);
+  assert.equal(await deleteSubIfId(ctx, watchKey, patient.subId, { role: SUB_ROLE.PATIENT }), false);
+
+  // 모르는 역할은 저장소에 닿기 전에 던진다
+  batches.length = 0;
+  await assert.rejects(deleteSubIfId(ctx, watchKey, patient.subId, { role: 'Patient' }), TypeError);
+  assert.deepEqual(batches, []);
 });
 
 test('patientSubExists 는 환자 구독 키만 본다', async () => {

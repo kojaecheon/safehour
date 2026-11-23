@@ -51,6 +51,8 @@ const PATIENT_RESULTS = Object.freeze([
   PUSH_RESULT.OFF_DONE,
   PUSH_RESULT.OFF_PENDING,
   PUSH_RESULT.PERMISSION_LOST,
+  // 해지가 400 이라 이 휴대폰에서만 껐다(전체 검토 보안 Low 1). 환자 쪽에서만 나온다
+  PUSH_RESULT.OFF_LOCAL,
 ]);
 
 const NEW_MESSAGE_KEYS = Object.freeze([
@@ -77,6 +79,7 @@ const NEW_SAFETY_KEYS = Object.freeze([
   'settings.patientPushNoGuarantee',
   'settings.patientPushStored',
   'settings.patientPushRenewNeeded',
+  'settings.patientPushOffLocal',
 ]);
 
 /** 실행기 상태(getPatientState 모양). 기본은 지원됨, 설정 켜짐, 워커 준비됨, 기록 없음 */
@@ -424,6 +427,30 @@ describe('Task 7 검토 반영', () => {
     assert.equal(shown.resultKey, 'settings.patientPushOffDone');
   });
 
+  test('해지가 400 이라 이 휴대폰에서만 끈 결과(OFF_LOCAL)는 서버에서 지웠다고 말하지 않고, 꺼진 자리와 숨은 항목에서 보인다(전체 검토 보안 Low 1)', () => {
+    const LOCAL = 'settings.patientPushOffLocal';
+    assert.equal(PATIENT_PUSH_RESULT_LINE[PUSH_RESULT.OFF_LOCAL], LOCAL);
+    assert.ok(PATIENT_PAIR_KEYS.has(LOCAL), '두 언어로 그린다');
+    // 남은 서버 구독의 알림이 올 수 있어 alert 로 알린다
+    const shown = view({ lastResult: PUSH_RESULT.OFF_LOCAL }, { lastAction: PUSH_USER_ACTION.OFF });
+    assert.deepEqual([shown.resultKey, shown.resultAlert, shown.switchOn], [LOCAL, true, false]);
+    // 다시 맞추기(동작 기록 없음)가 남긴 것도 보인다
+    assert.equal(view({ lastResult: PUSH_RESULT.OFF_LOCAL }).resultKey, LOCAL);
+    // 켜진 뒤나 끄는 중으로 바뀐 뒤에는 지난 결과다
+    assert.equal(view({ on: true, lastResult: PUSH_RESULT.OFF_LOCAL }).resultKey, null);
+    assert.equal(view({ offPending: true, lastResult: PUSH_RESULT.OFF_LOCAL }).resultKey, null);
+    // 쉼에서 끈 뒤 항목이 숨으면 절의 상태 칸에 남긴다
+    const hidden = view({ lastResult: PUSH_RESULT.OFF_LOCAL }, { enabled: false, checked: true, lastAction: PUSH_USER_ACTION.OFF });
+    assert.equal(hidden.visible, false);
+    assert.equal(hidden.hiddenResultKey, LOCAL);
+    assert.equal(view({ lastResult: PUSH_RESULT.OFF_LOCAL }, { enabled: false, checked: true }).hiddenResultKey, null);
+    // 문구: 이 휴대폰에서 껐고 서버에서는 지우지 못했으며, 알림이 계속 오면 서버 알림을 끄라고 한다
+    const line = settingsSafety[LOCAL];
+    assert.equal(line.ko, '이 휴대폰에서 껐어요. 서버에서는 지우지 못했어요. 마감 알림이 계속 오면 서버 알림을 꺼 주세요.');
+    assert.doesNotMatch(line.ko, /지웠어요/);
+    assert.doesNotMatch(line.en, /\bwe deleted\b/i);
+  });
+
   test('다시 맞추기가 남긴 GONE 은 받는 중(ON)에도 보인다. 켜기가 남긴 GONE 은 받는 중에는 지난 결과다', () => {
     const reconciled = view({ on: true, lastResult: PUSH_RESULT.GONE });
     assert.equal(reconciled.itemState, PUSH_ITEM_STATE.ON);
@@ -501,7 +528,7 @@ describe('문구 (Global Constraints, 정한 값 22·23)', () => {
         assert.ok(entry[lang].trim().length > 0, `${key}.${lang}`);
       }
     }
-    // 두 언어로 그리는 줄은 settings safety 블록의 새 문장 일곱이다
+    // 두 언어로 그리는 줄은 settings safety 블록의 새 문장들이다
     assert.deepEqual([...PATIENT_PAIR_KEYS].sort(), [...NEW_SAFETY_KEYS].sort());
   });
 

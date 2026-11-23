@@ -1547,6 +1547,33 @@ test('환자 구독: 쓰는 사이 지켜보기가 지워지거나 다른 토큰
   }
 });
 
+test('환자 구독: 다시 등록과 겹쳐 방금 쓴 구독을 지울 때, 그 사이 새 토큰으로 다른 기기가 구독했으면 그 구독은 지우지 않는다(전체 검토 f)', async () => {
+  const ctx = testCtx();
+  await register(ctx);
+  const NEW_TOKEN = otherToken(3);
+  const { subscription } = subscriptionFixture();
+  const theirs = { ...subscription, endpoint: MOZILLA };
+  const inner = ctx.kv;
+  let raced = false;
+  ctx.kv = {
+    async exec(batch) {
+      if (raced || !batch.some(([name, key]) => name === 'SET' && key === ctx.keys.patientSub(WATCH_KEY))) return inner.exec(batch);
+      raced = true;
+      ctx.kv = inner;
+      // 이 기기의 구독 SET 직전에 다시 등록(새 토큰)이 들어오고, 직후에 새 토큰을 가진 다른 기기가 구독한다
+      await register(ctx, { writeToken: NEW_TOKEN });
+      const out = await inner.exec(batch);
+      assert.deepEqual(await remind(ctx, { writeToken: NEW_TOKEN, subscription: theirs, lang: 'en' }), { ok: true });
+      return out;
+    },
+  };
+  assert.deepEqual(await remind(ctx), NOT_FOUND);
+  assert.equal(raced, true);
+  const stored = await readPatientSub(ctx);
+  assert.equal(stored?.endpoint, MOZILLA, '다른 기기의 새 구독은 남는다');
+  assert.equal(stored.lang, 'en');
+});
+
 test('deleteWatch 와 deleteOwnedWatches 는 환자 구독을 지우고 r: 예약을 취소한다', async () => {
   const ctx = testCtx();
   await register(ctx);

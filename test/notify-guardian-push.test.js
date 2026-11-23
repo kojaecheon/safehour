@@ -2608,14 +2608,26 @@ describe('환자 마감 알림', () => {
       assert.equal(runner.getPatientState().on, false);
     }
 
-    // 해지마저 닿지 않아도 결과는 그대로이고 다시 보내지 않는다(결과를 보지 않는다)
-    const both = setupPatient();
-    both.server.once('remind', 'network');
-    both.server.reply.unremind = () => 'network';
-    assert.equal(await both.runner.turnOnPatient(), PUSH_RESULT.NETWORK);
-    await both.runner.reconcile();
-    assert.equal(both.server.of('unremind').length, 1);
-    assert.equal(both.store.readPatientPush(), null);
+    // 해지마저 닿지 않으면 결과는 그대로이고, 이번 시도의 해시와 키로 끄는 중 기록을 남겨 다시 맞추기가 해지를 다시 보낸다(전체 검토 d:
+    // 남기지 않으면 서버 환자 구독이 기기 기록 없이 지켜보기 만료까지 알림을 보낸다)
+    for (const [reply, result] of [
+      ['network', PUSH_RESULT.NETWORK],
+      [503, PUSH_RESULT.UNAVAILABLE],
+    ]) {
+      const both = setupPatient();
+      both.server.once('remind', reply);
+      both.server.reply.unremind = () => 'network';
+      assert.equal(await both.runner.turnOnPatient(), result, String(reply));
+      assert.deepEqual(both.store.readPatientPush(), patientRecord({ endpointHash: hashOf(freshEndpoint(1)), pendingOff: true }));
+      const state = both.runner.getPatientState();
+      assert.deepEqual([state.on, state.offPending, state.lastResult], [false, true, result]);
+      assert.equal(both.browser.current, null, '끄는 중 기록은 브라우저 구독의 사용자가 아니라 방금 만든 구독은 지운다');
+      assert.deepEqual(both.store.readPendingServerDelete(), [], '서버 삭제 대기를 쓰지 않는다');
+      both.server.reply.unremind = () => 200;
+      await both.runner.reconcile();
+      assert.deepEqual(bodiesOf(both.server, 'unremind'), [unremindBody(), unremindBody()]);
+      assert.equal(both.store.readPatientPush(), null);
+    }
 
     // 켜진 기록이 있던 다시 POST(다시 맞추기)의 연결 실패는 해지하지 않는다: 서버 구독은 그 기록의 것이다
     const repost = setupPatient({ patient: { endpointHash: hashOf(E_OLD) }, existing: { endpoint: E_EXISTING, key: VAPID } });
@@ -2632,6 +2644,94 @@ describe('환자 마감 알림', () => {
     assert.deepEqual(again.server.of('unremind'), []);
     assert.deepEqual(again.store.readPatientPush(), patientRecord());
     assert.notEqual(again.browser.current, null, '켜진 기록이 쓰는 브라우저 구독은 남는다');
+  });
+
+  test('turnOnPatient: 되돌림 해지마저 닿지 않아도 계정이 바뀌었거나 지켜보기가 바뀌었거나 그사이 켜진 기록이 생겼으면 끄는 중 기록을 쓰지 않는다', async () => {
+    // 응답을 기다리는 사이 계정이 바뀌었다: 지금처럼 어느 계정에도 쓰지 않는다
+    const t = setupPatient();
+    t.server.once('remind', 'hang');
+    t.server.reply.unremind = () => 'network';
+    const pending = t.runner.turnOnPatient();
+    await until(() => t.server.hanging === 1);
+    signIn(t.store, t.clock, ACCOUNT_B);
+    t.server.release();
+    assert.equal(await pending, PUSH_RESULT.UNAVAILABLE);
+    assert.deepEqual(bodiesOf(t.server, 'unremind'), [unremindBody()]);
+    assert.equal(t.store.readPatientPush(), null, 'B 계정에 쓰지 않는다');
+    assert.equal(readRaw(t.storage, accountRecordKey(ACCOUNT_A, RECORD.patientPush)), null, 'A 계정에도 쓰지 않는다');
+
+    // 해지를 기다리는 사이 계정이 바뀌거나 보기 전용이 됐다
+    for (const change of [(s) => signIn(s.store, s.clock, ACCOUNT_B), (s) => s.store.setSession({ authenticated: false })]) {
+      const s = setupPatient();
+      s.server.once('remind', 'network');
+      s.server.reply.unremind = () => {
+        change(s);
+        return 'network';
+      };
+      assert.equal(await s.runner.turnOnPatient(), PUSH_RESULT.NETWORK);
+      assert.equal(readRaw(s.storage, accountRecordKey(ACCOUNT_A, RECORD.patientPush)), null);
+    }
+
+    // 해지를 기다리는 사이 다른 기기가 다시 등록해 쓰기 토큰이 바뀌었다(서버의 다시 등록이 환자 구독을 지웠다)
+    const replaced = setupPatient();
+    replaced.server.once('remind', 'network');
+    replaced.server.reply.unremind = () => {
+      assert.equal(replaced.store.writeGuardianWatch(watchRecordOf({ writeToken: writeTokenOf(10) })).ok, true);
+      return 'network';
+    };
+    assert.equal(await replaced.runner.turnOnPatient(), PUSH_RESULT.NETWORK);
+    assert.equal(replaced.store.readPatientPush(), null);
+
+    // 해지를 기다리는 사이 다른 탭이 켰다: 켜진 기록을 끄는 중으로 덮지 않는다
+    const other = setupPatient();
+    other.server.once('remind', 'network');
+    other.server.reply.unremind = () => {
+      assert.equal(other.store.writePatientPush(patientRecord()).ok, true);
+      return 'network';
+    };
+    assert.equal(await other.runner.turnOnPatient(), PUSH_RESULT.NETWORK);
+    assert.deepEqual(other.store.readPatientPush(), patientRecord());
+
+    // 해지가 400 이면 다시 보내도 같으므로 기록을 남기지 않는다
+    const bad = setupPatient();
+    bad.server.once('remind', 'network');
+    bad.server.reply.unremind = () => 400;
+    assert.equal(await bad.runner.turnOnPatient(), PUSH_RESULT.NETWORK);
+    assert.equal(bad.store.readPatientPush(), null);
+  });
+
+  test('getPatientState 의 renewNeeded 는 환자 계획만 본다: 보호자 기록이 묵어도 맞는 환자 기록과 환자 켜기 직후에는 다시 켜기가 아니다', async () => {
+    // 보호자 구독은 옛 키, 환자 기록과 브라우저 구독은 지금 키
+    const t = setupPatient({
+      copies: [{ watchId: W1 }],
+      subs: [subRecord(W1, { vapidKey: VAPID_OLD })],
+      patient: true,
+      existing: { endpoint: E_EXISTING, key: VAPID },
+    });
+    await t.runner.reconcile();
+    assert.equal(t.runner.getState(W1).renewNeeded, true, '보호자 항목은 그대로다(보호자 계획과 환자 계획의 논리합)');
+    let state = t.runner.getPatientState();
+    assert.deepEqual([state.on, state.renewNeeded], [true, false]);
+
+    // 보호자 기록이 묵은 채 환자 마감 알림을 켠다
+    const fresh = setupPatient({ copies: [{ watchId: W1 }], subs: [subRecord(W1, { vapidKey: VAPID_OLD })], existing: { endpoint: E_EXISTING, key: VAPID } });
+    await fresh.runner.reconcile();
+    assert.equal(fresh.runner.getState(W1).renewNeeded, true);
+    assert.equal(await fresh.runner.turnOnPatient(), PUSH_RESULT.ON);
+    state = fresh.runner.getPatientState();
+    assert.deepEqual([state.on, state.renewNeeded], [true, false]);
+    assert.equal(fresh.runner.getState(W1).renewNeeded, true);
+
+    // 환자 기록이 옛 키면 보호자 구독이 맞아도 환자 항목이 다시 켜기다
+    const stale = setupPatient({
+      copies: [{ watchId: W1 }],
+      subs: [subRecord(W1)],
+      patient: { vapidKey: VAPID_OLD },
+      existing: { endpoint: E_EXISTING, key: VAPID },
+    });
+    await stale.runner.reconcile();
+    assert.equal(stale.runner.getPatientState().renewNeeded, true);
+    assert.equal(stale.runner.getState(W1).renewNeeded, true);
   });
 
   test('turnOnPatient: 보호자 구독이 쓰는 브라우저 구독을 그대로 다시 쓴다(subscribe 0회)', async () => {
@@ -2808,12 +2908,19 @@ describe('환자 마감 알림', () => {
     const state = t.runner.getPatientState();
     assert.deepEqual([state.on, state.offPending, state.busy, state.lastResult], [false, false, false, PUSH_RESULT.OFF_DONE]);
 
-    // 404(이미 없음)와 400 도 끝난 것이다
-    for (const reply of [404, 400]) {
+    // 404(이미 없음)와 400 도 다시 보낼 것이 없어 기록을 지운다. 400 은 서버가 아무것도 지우지 않았으니 이 휴대폰에서만 껐다(OFF_LOCAL,
+    // 전체 검토 보안 Low 1)
+    for (const [reply, result] of [
+      [404, PUSH_RESULT.OFF_DONE],
+      [400, PUSH_RESULT.OFF_LOCAL],
+    ]) {
       const f = setupPatient({ patient: true, existing: { endpoint: E_EXISTING, key: VAPID } });
       f.server.reply.unremind = () => reply;
-      assert.equal(await f.runner.turnOffPatient(), PUSH_RESULT.OFF_DONE, String(reply));
+      assert.equal(await f.runner.turnOffPatient(), result, String(reply));
       assert.equal(f.store.readPatientPush(), null);
+      assert.equal(f.runner.getPatientState().lastResult, result);
+      await f.runner.reconcile();
+      assert.equal(f.server.of('unremind').length, 1, '다시 보내지 않는다');
     }
 
     // 지켜보기가 이미 없거나, 다른 watchId 이거나, 꺼졌으면 켜짐이 아니고 요청 없이 기록만 지운다
@@ -2892,6 +2999,15 @@ describe('환자 마감 알림', () => {
     await t.runner.reconcile();
     assert.equal(t.server.of('unremind').length, 4, '끝난 뒤에는 보내지 않는다');
 
+    // 다시 보낸 해지가 400 이면 기록을 지우고, 서버는 지우지 않았으니 바탕 길이어도 이 휴대폰에서만 껐다는 줄을 남긴다(전체 검토 보안 Low 1)
+    const bad = setupPatient({ patient: { pendingOff: true } });
+    bad.server.reply.unremind = () => 400;
+    await bad.runner.reconcile();
+    assert.equal(bad.store.readPatientPush(), null);
+    assert.equal(bad.runner.getPatientState().lastResult, PUSH_RESULT.OFF_LOCAL);
+    await bad.runner.reconcile();
+    assert.equal(bad.server.of('unremind').length, 1, '다시 보내지 않는다');
+
     // 보기 전용이면 다시 맞추기가 보내지 않는다(쓰기 가능할 때만)
     const readOnly = setupPatient({ patient: { pendingOff: true } });
     readOnly.store.setSession({ authenticated: false });
@@ -2946,6 +3062,22 @@ describe('환자 마감 알림', () => {
     assert.deepEqual(bodiesOf(lost.server, 'unremind'), [unremindBody()]);
     assert.equal(lost.runner.getPatientState().lastResult, PUSH_RESULT.PERMISSION_LOST);
     assert.equal(lost.runner.getPatientState().on, false);
+
+    // 권한을 잃어 끈 해지가 400 이어도 권한 안내다(권한 없이는 남은 서버 구독이 알림을 띄우지 못한다)
+    const lostBad = setupPatient({ patient: true, existing: { endpoint: E_EXISTING, key: VAPID } });
+    lostBad.NotificationImpl.permission = 'denied';
+    lostBad.server.reply.unremind = () => 400;
+    await lostBad.runner.reconcile();
+    assert.equal(lostBad.store.readPatientPush(), null);
+    assert.equal(lostBad.runner.getPatientState().lastResult, PUSH_RESULT.PERMISSION_LOST);
+
+    // 기기 알림 스위치를 꺼 끈 해지가 400 이면 이 휴대폰에서만 껐다는 줄이다(권한이 있어 남은 서버 구독의 알림이 뜬다)
+    const switchedBad = setupPatient({ patient: true, existing: { endpoint: E_EXISTING, key: VAPID } });
+    assert.equal(switchedBad.store.writePrefs({ notifications: false }).ok, true);
+    switchedBad.server.reply.unremind = () => 400;
+    await switchedBad.runner.reconcile();
+    assert.equal(switchedBad.store.readPatientPush(), null);
+    assert.equal(switchedBad.runner.getPatientState().lastResult, PUSH_RESULT.OFF_LOCAL);
 
     // 해지가 닿지 않아도 권한 안내를 남기고 기록은 끄는 중으로 남는다
     const pending = setupPatient({ patient: true, existing: { endpoint: E_EXISTING, key: VAPID } });
