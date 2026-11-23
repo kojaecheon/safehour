@@ -1351,12 +1351,17 @@ test('환자 구독: 틀린 토큰과 없는 watchId 는 같은 NOT_FOUND 이고
   // 틀린 쪽이 넘쳐도 맞는 토큰의 구독은 받는다(remind 를 따로 센다)
   assert.deepEqual(await remind(ctx), { ok: true });
 
-  // 해지의 틀린 토큰도 같은 remindBad 를 쓴다
+  // 해지는 삭제 경로라 틀린 토큰도 세지 않는다(다른 삭제 경로와 같다). 구독 쪽 remindBad 를 쓰지도 않는다
   const other = testCtx();
   await register(other);
   for (let i = 0; i < 15; i += 1) assert.deepEqual(await remind(other, { writeToken: otherToken(1) }), NOT_FOUND);
-  for (let i = 0; i < 15; i += 1) assert.deepEqual(await unremind(other, { writeToken: otherToken(1) }), NOT_FOUND);
-  assert.deepEqual(await unremind(other, { writeToken: otherToken(1) }), RATE_LIMITED);
+  const unremindCommands = recordKv(other);
+  for (let i = 0; i < 31; i += 1) assert.deepEqual(await unremind(other, { writeToken: otherToken(1) }), NOT_FOUND);
+  assert.ok(
+    unremindCommands.every(([name]) => name !== 'INCR' && name !== 'EXPIRE'),
+    '틀린 토큰의 해지는 계수기를 쓰지 않는다',
+  );
+  for (let i = 0; i < 15; i += 1) assert.deepEqual(await remind(other, { writeToken: otherToken(1) }), NOT_FOUND);
   assert.deepEqual(await remind(other, { writeToken: otherToken(1) }), RATE_LIMITED);
   // 형식이 틀린 id 는 저장소에 묻지 않는다(세지도 않는다)
   const commands = recordKv(other);
@@ -1464,6 +1469,20 @@ test('환자 구독 해지: 토큰이 맞으면 환자 구독이 없어도 ok, �
   assert.deepEqual(await unremind(ctx, { writeToken: otherToken(1) }), NOT_FOUND);
   assert.ok(await readPatientSub(ctx));
   assert.deepEqual(Object.keys(await unremind(ctx)), ['ok']);
+});
+
+test('다시 등록이 같은 토큰이면(응답을 잃은 재시도) 환자 구독을 남긴다', async () => {
+  const ctx = testCtx();
+  await register(ctx);
+  assert.deepEqual(await remind(ctx), { ok: true });
+  const before = await readPatientSub(ctx);
+  assert.deepEqual(await register(ctx), { ok: true, expiresOn: EXPIRES_ON });
+  const after = await readPatientSub(ctx);
+  assert.ok(after, '같은 토큰의 다시 등록은 환자 구독을 지우지 않는다');
+  assert.equal(after.subId, before.subId);
+  // 같은 토큰으로 해지도 된다
+  assert.deepEqual(await unremind(ctx), { ok: true });
+  assert.equal(await readPatientSub(ctx), null);
 });
 
 test('다시 등록(같은 watchId, 새 토큰)은 환자 구독을 지우고 보호자 구독은 남긴다', async () => {
