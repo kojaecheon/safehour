@@ -708,6 +708,7 @@ describe('서버 푸시와 겹치는 마감의 기기 알림', () => {
     assert.deepEqual(patient.options, [{ sharedWatchTag: false }, { sharedWatchTag: false }, { sharedBackTag: false }]);
     assert.equal(reads, 0, '환자 알림을 낼 때는 사본을 읽지 않는다');
     // 세 알림은 한꺼번에 돈다. 예약 id 태그로 낸 마감 지남은 떠 있는지 묻지 않아 먼저 끝날 수 있어 순서는 보지 않는다
+    assert.ok(!patient.asked.includes(delivered[2].id), '예약 id 태그로 낸 마감 지남은 떠 있는지 묻지 않는다');
     assert.deepEqual(
       patient.shown.map((s) => s.options.tag).sort(),
       delivered.map((i) => i.id).sort(),
