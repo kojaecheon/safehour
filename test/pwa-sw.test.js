@@ -565,8 +565,9 @@ describe('서버 푸시', () => {
     assert.deepEqual(Object.keys(options.data), ['url'], 'data 에는 url 하나만 둔다');
     assert.equal(options.data.url, '/g');
 
-    // A-1 이 보내는 모든 종류·언어·검수 스위치의 본문이 대체 문구로 떨어지지 않고 tag 가 그대로 실린다
-    for (const kind of Object.values(PUSH_KIND)) {
+    // A-1 이 보내는 모든 종류·언어·검수 스위치의 본문이 대체 문구로 떨어지지 않고 tag 가 그대로 실린다.
+    // 보호자 기기로 가는 셋만 본다. 환자 기기로 가는 PATIENT_REMINDER 는 url(/today)과 tag(sh-back-)가 다르다
+    for (const kind of [PUSH_KIND.OVERDUE, PUSH_KIND.CONFIRMED, PUSH_KIND.DEVICE_CHANGED]) {
       for (const lang of LANGS) {
         for (const reviewed of [
           { ja: false, zh: false },
