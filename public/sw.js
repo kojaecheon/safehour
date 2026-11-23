@@ -4,8 +4,9 @@
  *   1. 앱 셸과 보기 전용 화면(긴급 연락·한국어 카드·오늘/내일 일정·보호자 사본 보기·개인정보 고지)을
  *      오프라인에서 연다. 화면 HTML 은 네트워크 우선이고, 네트워크가 없으면 캐시한 사본을 준다.
  *   2. 화면이 쓰는 정적 파일(/_next/static — 파일 이름에 해시가 있어 바뀌지 않는다)과 아이콘·매니페스트를 캐시한다.
- *   3. 알림을 누르면 data.url 화면(허용 목록 /today, /g 안, 없으면 /today)을 연다. 서버 푸시는 /g 를 싣는다.
- *   4. 서버 푸시(보호자 기기)를 받으면 알림 하나를 낸다. 본문이 없거나 깨져도 대체 문구로 늘 하나를 낸다
+ *   3. 알림을 누르면 data.url 화면(허용 목록 /today, /g 안, 없으면 /today)을 연다. 보호자 기기로 가는 서버 푸시는 /g, 환자
+ *      마감 알림 푸시는 /today 를 싣는다.
+ *   4. 서버 푸시(보호자 기기, 환자 기기의 마감 알림)를 받으면 알림 하나를 낸다. 본문이 없거나 깨져도 대체 문구로 늘 하나를 낸다
  *      (조용한 푸시 0. 아이폰은 알림 없는 푸시가 쌓이면 권한을 거둔다).
  *   5. 페이지의 준비 확인 메시지(SAFEHOUR_SW_INFO)에 판과 push 처리 여부를 답한다. 페이지는 이 답을 받은 뒤에만
  *      구독한다(push 처리기가 없는 옛 워커가 구독을 받으면 푸시가 조용히 사라진다).
@@ -26,7 +27,7 @@
 
 'use strict';
 
-const SW_VERSION = '2026-11-16.1';
+const SW_VERSION = '2026-11-23.1';
 const CACHE_PREFIX = 'safehour-';
 const PAGE_CACHE = `${CACHE_PREFIX}pages-${SW_VERSION}`;
 const ASSET_CACHE = `${CACHE_PREFIX}assets-${SW_VERSION}`;
@@ -63,8 +64,16 @@ const PUSH_URL = '/g';
 /** 서버 푸시 제목·본문의 글자 수 상한. 비었거나 넘으면 대체 문구를 보인다 */
 const PUSH_TITLE_MAX = 80;
 const PUSH_BODY_MAX = 300;
-/** 서버 푸시 tag: 마감별(sh-watch-<날짜>-<HH:MM>)과 기기 바뀜(sh-watch-device)만 싣는다 (lib/server/watch/text.js) */
-const PUSH_TAG_RE = /^sh-watch-(\d{4}-\d{2}-\d{2}-\d{2}:\d{2}|device)$/;
+/**
+ * 서버 푸시 tag: 보호자 기기의 마감별(sh-watch-<날짜>-<HH:MM>)과 기기 바뀜(sh-watch-device), 환자 기기의 마감 알림
+ * (sh-back-<날짜>-<HH:MM>)만 싣는다 (lib/server/watch/text.js)
+ */
+const PUSH_TAG_RE = /^(sh-watch-(\d{4}-\d{2}-\d{2}-\d{2}:\d{2}|device)|sh-back-\d{4}-\d{2}-\d{2}-\d{2}:\d{2})$/;
+/**
+ * renotify 를 싣는 tag 의 머리. 보호자 기기의 sh-watch- 만 다시 울린다. 환자 마감 알림(sh-back-)은 같은 마감의 기기 마감 지남
+ * 알림(lib/notify/device.js backNotificationTag)과 거의 함께 오므로 소리 없이 갈아 끼운다(알림 칸 한 줄, 울림 한 번)
+ */
+const RENOTIFY_TAG_PREFIX = 'sh-watch-';
 /**
  * 푸시 본문을 읽지 못했을 때의 대체 문구. 서비스 워커는 사전을 읽지 못해 한국어 줄과 영어 줄을 글자 그대로 둔다.
  * 정본은 'notifications.serverPushFallback'(src/i18n/messages/notifications.js)이고 test/pwa-sw.test.js 가 같은지 본다.
@@ -97,7 +106,8 @@ function isPushText(value, max) {
 /**
  * 서버 푸시 본문(JSON 을 읽은 값, 못 읽었으면 null)으로 낼 알림.
  * title·body 가 둘 다 맞으면 그대로(서버가 구독 언어로 만든 문장), 아니면 대체 문구다.
- * tag 는 형식에 맞을 때만 싣고 그때만 renotify 를 싣는다(tag 없는 renotify 는 브라우저가 TypeError 로 거절한다).
+ * tag 는 형식에 맞을 때만 싣는다. renotify 는 tag 를 실은 때에만, 그 가운데 sh-watch- tag 에만 싣는다(tag 없는 renotify 는
+ * 브라우저가 TypeError 로 거절한다).
  * data 에는 url 하나만 둔다.
  */
 function pushNotification(data) {
@@ -110,7 +120,7 @@ function pushNotification(data) {
   };
   if (payload !== null && typeof payload.tag === 'string' && PUSH_TAG_RE.test(payload.tag)) {
     options.tag = payload.tag;
-    options.renotify = true;
+    if (payload.tag.startsWith(RENOTIFY_TAG_PREFIX)) options.renotify = true;
   }
   return { title: valid ? payload.title : PUSH_FALLBACK_TITLE, options };
 }

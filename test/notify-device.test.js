@@ -10,6 +10,7 @@ import assert from 'node:assert/strict';
 
 import { readFileSync } from 'node:fs';
 import {
+  backNotificationTag,
   deliverToDevice,
   mayShareWatchTag,
   NOTIFICATION_CLICK_PATHS,
@@ -291,9 +292,9 @@ describe('알림 칸의 tag: 서버 푸시와 한 줄 (계획 A-3 다르게 정�
       if (prevTz === undefined) delete process.env.TZ;
       else process.env.TZ = prevTz;
     }
-    // 환자 기기의 알림(마감 지남 포함)은 예약 id 그대로다
+    // 환자 기기의 알림은 예약 id 그대로다. 마감 지남(RETURN_PASSED)만 환자 마감 알림 태그(sh-back)를 준다(아래 sh-back 묶음)
     assert.ok(ITEMS.length >= 4);
-    for (const item of ITEMS) assert.equal(notificationTagOf(item), item.id, item.kind);
+    for (const item of ITEMS.filter((i) => i.kind !== NOTIFY_KIND.RETURN_PASSED)) assert.equal(notificationTagOf(item), item.id, item.kind);
     // 시각을 읽을 수 없는 보호자 항목은 예약 id 로 둔다(던지지 않는다)
     const [item] = companionItems('06:00', '18:00');
     for (const broken of [{ ...item, at: 'not-a-date' }, { ...item, at: undefined }, { ...item, time: '25:00' }]) {
@@ -523,6 +524,130 @@ describe('알림 칸의 tag: 서버 푸시와 한 줄 (계획 A-3 다르게 정�
     for (const patientItem of ITEMS) assert.equal(mayShareWatchTag(patientItem, onlySource, W_A), false, patientItem.kind);
     assert.equal(mayShareWatchTag({ ...item, at: 'not-a-date' }, onlySource, W_A), false);
     assert.equal(mayShareWatchTag(null, onlySource, W_A), false);
+  });
+});
+
+describe('환자 마감 지남의 tag: 서버 환자 마감 알림과 한 줄 (환자 기기 푸시 계획 정한 값 20, Review Focus 4)', () => {
+  const PASSED = ITEMS.find((i) => i.kind === NOTIFY_KIND.RETURN_PASSED);
+  const BACK_1200 = `sh-back-${DATE}-12:00`;
+
+  /** 실행기가 환자 기록을 보고 정한 sharedBackTag 를 넘긴 기기 알림 환경 */
+  const backEnv = (registration, NotificationImpl, extra = {}) => ({
+    store: fakeStore(),
+    nav: fakeNav({ registration }),
+    NotificationImpl,
+    sharedBackTag: true,
+    ...extra,
+  });
+
+  test('backNotificationTag 는 서버 pushPayload(PATIENT_REMINDER) 의 tag 와 같다', () => {
+    for (const [date, time] of [
+      [DATE, '18:00'],
+      [DATE, '23:55'],
+      ['2026-12-31', '00:05'],
+    ]) {
+      for (const lang of ['ko', 'en', 'ja', 'zh']) {
+        const serverTag = JSON.parse(pushPayload(PUSH_KIND.PATIENT_REMINDER, { date, time, lang })).tag;
+        assert.equal(backNotificationTag(date, time), serverTag, `${date} ${time} ${lang}`);
+      }
+      // 같은 마감의 보호자 태그와는 다르다(환자 기기와 보호자 기기의 알림이 서로 갈아 끼우지 않는다)
+      assert.notEqual(backNotificationTag(date, time), watchNotificationTag(date, time));
+    }
+    // 예약 항목에서 만든 tag 도 같은 마감의 서버 tag 와 같다
+    assert.ok(PASSED);
+    assert.equal(notificationTagOf(PASSED), JSON.parse(pushPayload(PUSH_KIND.PATIENT_REMINDER, { date: DATE, time: '12:00', lang: 'ko' })).tag);
+  });
+
+  test('RETURN_PASSED 는 sharedBackTag 가 참일 때만 sh-back 태그로 내고, 같은 태그가 떠 있으면 내지 않는다', async () => {
+    // 마감 시각에 온 서버 환자 마감 알림이 알림 칸에 떠 있다
+    const reg = fakeRegistration({ displayed: [{ tag: BACK_1200 }] });
+    const a = fakeNotification();
+    assert.equal(await deliverToDevice(PASSED, backEnv(reg, a.FakeNotification)), false);
+    assert.deepEqual(reg.asked, [{ tag: BACK_1200 }]);
+    assert.equal(reg.shown.length, 0, '보던 알림을 덮어 다시 울리지 않는다');
+    assert.equal(a.made.length, 0, '생성자로도 내지 않는다');
+
+    // 다른 마감, 같은 시각의 보호자 태그, 이 알림의 예약 id 만 떠 있으면 sh-back 태그로 낸다
+    const other = fakeRegistration({
+      displayed: [{ tag: `sh-back-${DATE}-11:00` }, { tag: watchNotificationTag(DATE, '12:00') }, { tag: PASSED.id }],
+    });
+    const b = fakeNotification();
+    assert.equal(await deliverToDevice(PASSED, backEnv(other, b.FakeNotification)), true);
+    assert.deepEqual(other.asked, [{ tag: BACK_1200 }]);
+    assert.equal(other.shown.length, 1);
+    assert.equal(other.shown[0].options.tag, BACK_1200);
+    assert.deepEqual(other.shown[0].options.data, { url: '/today' });
+    assert.ok(!('renotify' in other.shown[0].options), '기기 알림도 renotify 를 싣지 않는다');
+    assert.equal(b.made.length, 0);
+
+    // 서비스 워커가 없어 생성자로 낼 때도 sh-back 태그다
+    const c = fakeNotification();
+    assert.equal(await deliverToDevice(PASSED, backEnv(null, c.FakeNotification)), true);
+    assert.equal(c.made[0].options.tag, BACK_1200);
+
+    // sharedWatchTag 는 환자 마감 지남에 쓰이지 않는다: sharedBackTag 없이 sharedWatchTag 만 참이면 예약 id 태그로 내고 묻지 않는다
+    const watchOnly = fakeRegistration({ displayed: [{ tag: BACK_1200 }] });
+    const d = fakeNotification();
+    assert.equal(await deliverToDevice(PASSED, backEnv(watchOnly, d.FakeNotification, { sharedBackTag: false, sharedWatchTag: true })), true);
+    assert.deepEqual(watchOnly.asked, []);
+    assert.equal(watchOnly.shown[0].options.tag, PASSED.id);
+
+    // sharedBackTag 는 다른 종류에 쓰이지 않는다: 보호자 마감 지남은 sharedWatchTag 만, 환자 60·30분 전 알림은 늘 예약 id 다
+    const [companion] = planNotifications(null, { nowMs: kst('06:00'), companionDay: { date: DATE, patientReturn: [{ by: '12:00' }] } });
+    const guardianReg = fakeRegistration({ displayed: [{ tag: watchNotificationTag(DATE, '12:00') }, { tag: BACK_1200 }] });
+    assert.equal(await deliverToDevice(companion, backEnv(guardianReg, fakeNotification().FakeNotification)), true);
+    assert.deepEqual(guardianReg.asked, []);
+    assert.equal(guardianReg.shown[0].options.tag, companion.id);
+    for (const item of ITEMS.filter((i) => i.kind !== NOTIFY_KIND.RETURN_PASSED)) {
+      const patientReg = fakeRegistration({ displayed: [{ tag: BACK_1200 }] });
+      assert.equal(await deliverToDevice(item, backEnv(patientReg, fakeNotification().FakeNotification)), true, item.kind);
+      assert.equal(patientReg.shown[0].options.tag, item.id, item.kind);
+    }
+  });
+
+  test('RETURN_PASSED 는 sharedBackTag 가 거짓이면 예약 id 태그로 내고 떠 있는지 묻지 않는다', async () => {
+    assert.notEqual(PASSED.id, BACK_1200);
+    for (const sharedBackTag of [undefined, false, 'yes', 1]) {
+      // 같은 마감의 서버 환자 마감 알림과 이 알림의 예약 id tag 가 모두 떠 있어도 낸다
+      const reg = fakeRegistration({ displayed: [{ tag: BACK_1200 }, { tag: PASSED.id }] });
+      const { FakeNotification, made } = fakeNotification();
+      const env = { store: fakeStore(), nav: fakeNav({ registration: reg }), NotificationImpl: FakeNotification };
+      if (sharedBackTag !== undefined) env.sharedBackTag = sharedBackTag;
+      assert.equal(await deliverToDevice(PASSED, env), true, String(sharedBackTag));
+      assert.deepEqual(reg.asked, [], String(sharedBackTag));
+      assert.equal(reg.shown.length, 1, String(sharedBackTag));
+      assert.equal(reg.shown[0].options.tag, PASSED.id, `${sharedBackTag}: 서버 환자 마감 알림을 갈아 끼우지 않는다`);
+      assert.deepEqual(reg.shown[0].options.data, { url: '/today' }, String(sharedBackTag));
+      assert.equal(made.length, 0, String(sharedBackTag));
+    }
+    // 서비스 워커가 없어 생성자로 낼 때도 같은 tag 를 쓴다
+    const a = fakeNotification();
+    assert.equal(await deliverToDevice(PASSED, { store: fakeStore(), nav: fakeNav({ registration: null }), NotificationImpl: a.FakeNotification }), true);
+    assert.equal(a.made[0].options.tag, PASSED.id);
+  });
+
+  test('23:55 마감의 RETURN_PASSED 태그 날짜는 마감의 KST 날짜다(시간대와 무관)', () => {
+    const outing = (id, departAt, returnBy) => ({ id, departAt, returnBy, returnPlace: 'LODGING', deadlineReason: 'RETURN_TIME', stops: [] });
+    const dayPlan = { date: DATE, effective: {}, blocks: [], outings: [outing('o1', '00:10', '00:30'), outing('o2', '22:00', '23:55')], guardianOutings: [] };
+    const prevTz = process.env.TZ;
+    try {
+      // 00:30 KST 는 UTC 로 전날, 23:55 KST 는 UTC+14 지역 시각으로 다음 날이다: 어느 쪽으로도 날짜가 밀리지 않아야 한다
+      for (const tz of ['Asia/Seoul', 'UTC', 'America/Los_Angeles', 'America/New_York', 'Pacific/Kiritimati']) {
+        process.env.TZ = tz;
+        const passed = planNotifications(dayPlan, { nowMs: kst('00:00') }).filter((i) => i.kind === NOTIFY_KIND.RETURN_PASSED);
+        assert.deepEqual(passed.map(notificationTagOf), [`sh-back-${DATE}-00:30`, `sh-back-${DATE}-23:55`], tz);
+        for (const item of passed) {
+          assert.equal(notificationTagOf(item), JSON.parse(pushPayload(PUSH_KIND.PATIENT_REMINDER, { date: DATE, time: item.time, lang: 'ko' })).tag, tz);
+        }
+      }
+    } finally {
+      if (prevTz === undefined) delete process.env.TZ;
+      else process.env.TZ = prevTz;
+    }
+    // 시각을 읽을 수 없는 항목은 예약 id 로 둔다(던지지 않는다)
+    for (const broken of [{ ...PASSED, at: 'not-a-date' }, { ...PASSED, at: undefined }, { ...PASSED, at: 42 }, { ...PASSED, time: '25:00' }, { ...PASSED, time: undefined }]) {
+      assert.equal(notificationTagOf(broken), PASSED.id, JSON.stringify(broken));
+    }
   });
 });
 
