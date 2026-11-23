@@ -17,7 +17,9 @@
 // - 누른 버튼이 사라져도 포커스를 잃지 않게 결과 줄로 옮긴다.
 // - watchId·쓰기 토큰을 화면에 보이거나 기록하지 않는다.
 // - 상태 줄 아래에 '앱이 닫혀 있어도 마감 알림 받기' 항목(PatientPushItem, 계획 2026-11-18 Task 7)을 둔다. 보일지는 항목이 정하고,
-//   이 절의 확인 시트가 열려 있으면 inert 로 막는다. 절이 숨거나 결과 줄만 남은 동안에는 그리지 않는다.
+//   이 절의 확인 시트가 열려 있거나 끄기·서버 지우기가 도는 동안에는 inert 로 막는다. 절이 숨거나 결과 줄만 남은 동안에는 그리지 않는다.
+// - 항목이 끄기로 숨으면(쉼에서 끔 등) 항목이 넘긴 끝난 줄(두 언어)을 이 절의 결과 줄에 두고, 포커스가 몸통으로 떨어졌으면 결과 줄로
+//   옮긴다(누른 스위치가 사라져도 포커스를 잃지 않고 끝난 사실을 읽어 준다). 줄은 다음 결과가 올 때까지 남는다.
 
 import { useEffect, useRef, useState } from 'react';
 import { getWatchSync } from '@/lib/trip/client.js';
@@ -75,6 +77,12 @@ export default function ServerPushSection({ status, showReadOnly, noteKey, inert
     setSheet(next);
   }
 
+  /** 항목이 끄기로 숨었을 때: 끝난 줄을 결과 줄에 두고, 포커스를 잃었으면 결과 줄로 옮긴다 */
+  function itemHidden(key, lostFocus) {
+    setOutcome({ key, pair: true });
+    if (lostFocus) statusRef.current?.focus();
+  }
+
   async function turnOff(requestClose) {
     if (busy || !view.canTurnOff) return;
     requestClose();
@@ -117,7 +125,8 @@ export default function ServerPushSection({ status, showReadOnly, noteKey, inert
           enabled={config.enabled}
           checked={config.checked}
           watchState={watch.state}
-          inert={openSheet !== null}
+          inert={openSheet !== null || busy !== null}
+          onHidden={itemHidden}
         />
       )}
       {view.visible && (

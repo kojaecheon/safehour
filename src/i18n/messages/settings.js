@@ -298,12 +298,21 @@ export const messages = {
     ja: '今はオンにできませんでした。しばらくしてから、もう一度お試しください。',
     zh: '暂时无法开启。请稍后再试。',
   },
-  // 실행기 결과 GONE(404): 이 휴대폰의 서버 알림 정보가 서버에 없다(다른 기기가 다시 설정했을 수 있다)
+  // 실행기 결과 GONE(404): 이 휴대폰의 서버 알림 정보가 서버에 없다(다른 기기가 다시 설정했을 수 있다).
+  // 켜기 실패뿐 아니라 받는 중에 다시 맞추기·다시 켜기가 남기기도 해서 켜기와 무관하게 읽히게 쓴다(Task 7 검토, ja·zh 검수 전)
   'settings.patientPushGone': {
-    ko: '서버에서 이 휴대폰의 서버 알림을 찾지 못해 켜지 못했어요. 다른 기기에서 서버 알림을 다시 설정했을 수 있어요.',
-    en: "The server couldn't find this phone's server alerts, so this didn't turn on. Server alerts may have been set up again on another device.",
-    ja: 'サーバーでこのスマートフォンのサーバー通知が見つからず、オンにできませんでした。別の端末でサーバー通知が設定し直された可能性があります。',
-    zh: '服务器上找不到此手机的服务器提醒，因此无法开启。服务器提醒可能已在其他设备上重新设置。',
+    ko: '서버에서 이 휴대폰의 서버 알림을 찾지 못했어요. 다른 기기에서 서버 알림을 다시 설정했을 수 있어요.',
+    en: "The server couldn't find this phone's server alerts. Server alerts may have been set up again on another device.",
+    ja: 'サーバーでこのスマートフォンのサーバー通知が見つかりませんでした。別の端末でサーバー通知が設定し直された可能性があります。',
+    zh: '服务器上找不到此手机的服务器提醒。服务器提醒可能已在其他设备上重新设置。',
+  },
+  // 실행기 결과 OFF: 화면을 연 뒤 서버 알림 스위치가 꺼져 켜기·다시 켜기가 끝나지 못했다(절은 아직 켜져 있다고 보일 수 있다).
+  // ja·zh 검수 전
+  'settings.patientPushServerOff': {
+    ko: '서버 알림이 지금 멈춰 있어 켜지 못했어요.',
+    en: "Server alerts are paused right now, so this didn't turn on.",
+    ja: 'サーバー通知が現在止まっているため、オンにできませんでした。',
+    zh: '服务器提醒目前已暂停，因此无法开启。',
   },
 
   // ── 더보기 (/more) ──
@@ -445,12 +454,22 @@ export const safety = {
     ja: 'このスマートフォンではオフにしました。接続されたらサーバーからも削除します。それまでは期限の通知が届くことがあります。',
     zh: '已在此手机上关闭。连接网络后也会从服务器删除。在此之前仍可能收到截止提醒。',
   },
-  // 켜진 기록이 있는데 서버 알림 스위치가 꺼졌다고 서버가 답했을 때(결과 OFF 도 이 줄이다)
+  // 켜진 기록이 있는데 서버 알림 스위치가 꺼졌다고 서버가 답했을 때. 절의 멈춤 줄(settings.serverPushPaused) 바로 뒤에 늘 함께
+  // 보이므로 그 줄을 되풀이하지 않고 이 휴대폰에 미치는 영향만 말한다('그동안'은 절 줄의 '멈춰 있는' 동안이다, Task 7 검토,
+  // ja·zh 검수 전)
   'settings.patientPushPaused': {
-    ko: '서버 알림이 쉬는 동안에는 앱이 닫혀 있으면 마감 알림이 오지 않아요. 앱이 열려 있을 때 알림은 그대로 받아요.',
-    en: "While server alerts are paused, return time alerts won't arrive when the app is closed. You still get alerts while the app is open.",
-    ja: 'サーバー通知が休止している間は、アプリが閉じていると期限の通知は届きません。アプリが開いているときの通知はこれまでどおり受け取れます。',
-    zh: '服务器提醒暂停期间，应用关闭时不会收到截止提醒。应用打开时仍会照常收到提醒。',
+    ko: '그동안 앱이 닫혀 있으면 이 휴대폰에 마감 알림이 오지 않아요. 앱이 열려 있을 때 알림은 그대로 받아요.',
+    en: "While they are paused, this phone won't get return time alerts when the app is closed. You still get alerts while the app is open.",
+    ja: 'その間、アプリが閉じていると、このスマートフォンに期限の通知は届きません。アプリが開いているときの通知はこれまでどおり受け取れます。',
+    zh: '在此期间，应用关闭时此手机不会收到截止提醒。应用打开时仍会照常收到提醒。',
+  },
+  // 켜진 기록이 있는데 다시 켜기가 필요할 때(설정 키가 바뀌었거나 브라우저 구독이 없다). guardian.pushRenew 와 같은 뜻이고
+  // 이 휴대폰에 알림이 오는지를 말하는 문장이라 두 언어로 보인다(Task 7 검토, ja·zh 검수 전)
+  'settings.patientPushRenewNeeded': {
+    ko: '알림 설정이 바뀌어 다시 켜야 해요. 다시 켜기 전까지 앱이 닫혀 있으면 이 휴대폰에 마감 알림이 오지 않아요.',
+    en: "Alert settings changed, so you need to turn this on again. Until you do, this phone won't get return time alerts while the app is closed.",
+    ja: '通知の設定が変わったため、もう一度オンにする必要があります。オンにし直すまでは、アプリが閉じているとこのスマートフォンに期限の通知は届きません。',
+    zh: '提醒设置已变更，需要重新开启。重新开启之前，应用关闭时此手机不会收到截止提醒。',
   },
   'settings.patientPushPermissionLost': {
     ko: '알림 권한이 꺼져 마감 알림도 껐어요.',

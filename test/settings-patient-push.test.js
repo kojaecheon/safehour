@@ -66,6 +66,7 @@ const NEW_MESSAGE_KEYS = Object.freeze([
   'settings.patientPushNetwork',
   'settings.patientPushUnavailable',
   'settings.patientPushGone',
+  'settings.patientPushServerOff',
 ]);
 const NEW_SAFETY_KEYS = Object.freeze([
   'settings.patientPushOn',
@@ -75,6 +76,7 @@ const NEW_SAFETY_KEYS = Object.freeze([
   'settings.patientPushPermissionLost',
   'settings.patientPushNoGuarantee',
   'settings.patientPushStored',
+  'settings.patientPushRenewNeeded',
 ]);
 
 /** 실행기 상태(getPatientState 모양). 기본은 지원됨, 설정 켜짐, 워커 준비됨, 기록 없음 */
@@ -291,7 +293,7 @@ describe('버튼 (정한 값 18)', () => {
     const renew = view({ on: true, renewNeeded: true });
     assert.equal(renew.itemState, PUSH_ITEM_STATE.RENEW_NEEDED);
     assert.equal(renew.action, PUSH_ACTION.RENEW);
-    assert.deepEqual(renew.lineKeys, ['guardian.pushRenew']);
+    assert.deepEqual(renew.lineKeys, ['settings.patientPushRenewNeeded']);
     assert.equal(renew.switchOn, true);
     const reload = view({ swReady: false });
     assert.equal(reload.itemState, PUSH_ITEM_STATE.SW_NOT_READY);
@@ -318,7 +320,8 @@ describe('결과 줄 (정한 값 21, A-3 검토 I1 과 같은 규칙)', () => {
       }
     }
     assert.equal(PATIENT_PUSH_RESULT_LINE[PUSH_RESULT.READ_ONLY], 'settings.readOnlyNote');
-    assert.equal(PATIENT_PUSH_RESULT_LINE[PUSH_RESULT.OFF], 'settings.patientPushPaused');
+    // 서버 꺼짐 결과는 켜기·다시 켜기의 실패 줄이다(쉼 상태 줄은 절의 멈춤 줄 뒤에 붙는 짧은 줄이라 혼자 읽히지 않는다, Task 7 검토)
+    assert.equal(PATIENT_PUSH_RESULT_LINE[PUSH_RESULT.OFF], 'settings.patientPushServerOff');
   });
 
   test('실패는 alert, 켜짐·끄기·쉼은 status 로 보인다', () => {
@@ -340,7 +343,7 @@ describe('결과 줄 (정한 값 21, A-3 검토 I1 과 같은 규칙)', () => {
     }
     assert.deepEqual(shown({ lastResult: PUSH_RESULT.PERMISSION_LOST }), { key: 'settings.patientPushPermissionLost', alert: true });
     assert.deepEqual(shown({ lastResult: PUSH_RESULT.OFF_DONE }), { key: 'settings.patientPushOffDone', alert: false });
-    // 서버 꺼짐 결과는 스위치가 꺼졌다고 서버가 답한 동안만이고, 그때는 쉼 줄과 같아 한 번만 보인다
+    // 서버 꺼짐 결과는 켜기·다시 켜기가 돌려받았을 때만 보인다(바탕 길은 남기지 않는다)
     assert.equal(shown({ lastResult: PUSH_RESULT.OFF }), null);
     assert.equal(shown({ on: true, lastResult: PUSH_RESULT.OFF }, { enabled: false }), null);
     // 켜짐 결과는 켜짐 줄과 같아 한 번만 보인다
@@ -348,8 +351,8 @@ describe('결과 줄 (정한 값 21, A-3 검토 I1 과 같은 규칙)', () => {
   });
 
   test('지금 상태와 맞지 않는 옛 결과는 보이지 않는다', () => {
-    // 켜진 동안의 실패·끄기 결과(다른 탭이 켬, 다시 맞추기 뒤)
-    for (const result of [PUSH_RESULT.NETWORK, PUSH_RESULT.FAILED, PUSH_RESULT.GONE, PUSH_RESULT.OFF_DONE, PUSH_RESULT.PERMISSION_LOST]) {
+    // 켜진 동안의 실패·끄기 결과(다른 탭이 켬, 다시 맞추기 뒤). GONE 은 다시 맞추기가 켜진 채 남기므로 여기에 없다(Task 7 검토)
+    for (const result of [PUSH_RESULT.NETWORK, PUSH_RESULT.FAILED, PUSH_RESULT.OFF_DONE, PUSH_RESULT.PERMISSION_LOST]) {
       assert.equal(view({ on: true, lastResult: result }).resultKey, null, result);
     }
     // 꺼진 뒤의 켜짐 결과
@@ -377,6 +380,107 @@ describe('결과 줄 (정한 값 21, A-3 검토 I1 과 같은 규칙)', () => {
     assert.equal(view({ lastResult: PUSH_RESULT.NETWORK }, { lastAction: PUSH_USER_ACTION.ON }).resultKey, 'settings.patientPushNetwork');
     // 끄기 결과(성공)는 동작별 문구를 쓰지 않는다
     assert.equal(view({ lastResult: PUSH_RESULT.OFF_DONE }, { lastAction: PUSH_USER_ACTION.OFF }).resultKey, 'settings.patientPushOffDone');
+  });
+});
+
+describe('Task 7 검토 반영', () => {
+  test('화면을 연 뒤 서버 스위치가 꺼져 켜기·다시 켜기가 서버 꺼짐으로 끝나면 결과 줄이 보인다', () => {
+    const SERVER_OFF = 'settings.patientPushServerOff';
+    // 켜기: 기록이 없어 켤 수 있는 자리로 돌아가고 실패 줄(alert)이 있다
+    const on = view({ lastResult: PUSH_RESULT.OFF }, { lastAction: PUSH_USER_ACTION.ON });
+    assert.equal(on.itemState, PUSH_ITEM_STATE.AVAILABLE);
+    assert.equal(on.resultKey, SERVER_OFF);
+    assert.equal(on.resultAlert, true);
+    // 다시 켜기: 다시 켜기 상태 옆에 보인다
+    const renew = view({ on: true, renewNeeded: true, lastResult: PUSH_RESULT.OFF }, { lastAction: PUSH_USER_ACTION.RENEW });
+    assert.equal(renew.resultKey, SERVER_OFF);
+    assert.equal(renew.resultAlert, true);
+    // 받는 중(ON)에는 A-3 실패 묶음과 같이 보이지 않는다
+    assert.equal(view({ on: true, lastResult: PUSH_RESULT.OFF }, { lastAction: PUSH_USER_ACTION.RENEW }).resultKey, null);
+    // 동작 기록이 없거나 끄기면 보이지 않는다(바탕 길은 OFF 를 남기지 않는다)
+    assert.equal(view({ lastResult: PUSH_RESULT.OFF }).resultKey, null);
+    assert.equal(view({ lastResult: PUSH_RESULT.OFF }, { lastAction: PUSH_USER_ACTION.OFF }).resultKey, null);
+  });
+
+  test('쉼(PAUSED)에서 끄기가 끝나 항목이 숨으면 절의 상태 줄에 남길 끄기 완료 줄을 준다', () => {
+    const hidden = view({ lastResult: PUSH_RESULT.OFF_DONE }, { enabled: false, checked: true, lastAction: PUSH_USER_ACTION.OFF });
+    assert.equal(hidden.visible, false);
+    assert.equal(hidden.itemState, PUSH_ITEM_STATE.HIDDEN);
+    assert.equal(hidden.hiddenResultKey, 'settings.patientPushOffDone');
+    assert.ok(PATIENT_PAIR_KEYS.has(hidden.hiddenResultKey), '두 언어로 그린다');
+    // 항목 안의 결과 줄은 없다(숨은 항목은 그리지 않는다)
+    assert.equal(hidden.resultKey, null);
+    // 화면이 시작한 끄기가 아니거나(다시 맞추기) 끄기 완료가 아니면 남기지 않는다
+    assert.equal(view({ lastResult: PUSH_RESULT.OFF_DONE }, { enabled: false, checked: true }).hiddenResultKey, null);
+    assert.equal(
+      view({ lastResult: PUSH_RESULT.OFF_PENDING }, { enabled: false, checked: true, lastAction: PUSH_USER_ACTION.OFF }).hiddenResultKey,
+      null,
+    );
+    assert.equal(view({}, { enabled: false, checked: true }).hiddenResultKey, null);
+    // 보이는 항목은 결과 줄을 스스로 보인다
+    const shown = view({ lastResult: PUSH_RESULT.OFF_DONE }, { lastAction: PUSH_USER_ACTION.OFF });
+    assert.equal(shown.visible, true);
+    assert.equal(shown.hiddenResultKey, null);
+    assert.equal(shown.resultKey, 'settings.patientPushOffDone');
+  });
+
+  test('다시 맞추기가 남긴 GONE 은 받는 중(ON)에도 보인다. 켜기가 남긴 GONE 은 받는 중에는 지난 결과다', () => {
+    const reconciled = view({ on: true, lastResult: PUSH_RESULT.GONE });
+    assert.equal(reconciled.itemState, PUSH_ITEM_STATE.ON);
+    assert.equal(reconciled.resultKey, 'settings.patientPushGone');
+    assert.equal(reconciled.resultAlert, true);
+    // 다시 켜기가 돌려받은 GONE 도 받는 중에 보인다(기록은 켜진 채 남는다)
+    assert.equal(view({ on: true, lastResult: PUSH_RESULT.GONE }, { lastAction: PUSH_USER_ACTION.RENEW }).resultKey, 'settings.patientPushGone');
+    // 켜기의 GONE 은 기록을 쓰지 않는다. 그 뒤 받는 중이면 다른 곳에서 켠 것이라 지난 결과다
+    assert.equal(view({ on: true, lastResult: PUSH_RESULT.GONE }, { lastAction: PUSH_USER_ACTION.ON }).resultKey, null);
+    // 받는 중이 아니면 예전 그대로 보인다
+    assert.equal(view({ lastResult: PUSH_RESULT.GONE }, { lastAction: PUSH_USER_ACTION.ON }).resultKey, 'settings.patientPushGone');
+  });
+
+  test('기기 알림 스위치가 꺼져 있으면 켜진 기록이 있어도 켜진 것으로 그리지 않는다(A-3 mainOn)', () => {
+    for (const over of [{ on: true }, { on: true, renewNeeded: true }]) {
+      const model = view(over, { mainOn: false });
+      const label = JSON.stringify(over);
+      assert.equal(model.visible, true, label);
+      assert.equal(model.itemState, PUSH_ITEM_STATE.AVAILABLE, label);
+      assert.equal(model.switchOn, false, label);
+      assert.ok(!model.lineKeys.includes('settings.patientPushOn'), label);
+      assert.equal(model.action, null, `${label}: 다시 켜기 버튼이 없다`);
+      assert.equal(model.canToggle, true, `${label}: 켜기를 누르면 기기 알림도 켠다(정한 값 12)`);
+    }
+    // 서버 스위치가 꺼졌으면 쉼으로도 그리지 않고 숨는다
+    assert.equal(view({ on: true }, { enabled: false, checked: true, mainOn: false }).visible, false);
+    // 끄는 중은 기기 알림 스위치와 무관하게 보인다(그 전까지 알림이 올 수 있다)
+    assert.ok(view({ offPending: true }, { mainOn: false }).lineKeys.includes('settings.patientPushOffPending'));
+    // 켜져 있거나 모르면(입력 없음) 예전 그대로다
+    assert.equal(view({ on: true }, { mainOn: true }).itemState, PUSH_ITEM_STATE.ON);
+    assert.equal(view({ on: true }).itemState, PUSH_ITEM_STATE.ON);
+  });
+
+  test('다시 켜기 필요 줄은 settings safety 블록의 문장이고 두 언어로 그린다', () => {
+    const model = view({ on: true, renewNeeded: true });
+    assert.deepEqual(model.lineKeys, ['settings.patientPushRenewNeeded']);
+    assert.ok(PATIENT_PAIR_KEYS.has('settings.patientPushRenewNeeded'));
+    assert.ok(settingsSafety['settings.patientPushRenewNeeded']);
+    assert.equal(settingsMessages['settings.patientPushRenewNeeded'], undefined);
+  });
+
+  test('쉼 줄은 절의 멈춤 줄 뒤에서 이 휴대폰에 미치는 영향만 말하고, GONE 줄은 켜기와 무관하게 읽힌다', () => {
+    const paused = settingsSafety['settings.patientPushPaused'];
+    assert.equal(paused.ko, '그동안 앱이 닫혀 있으면 이 휴대폰에 마감 알림이 오지 않아요. 앱이 열려 있을 때 알림은 그대로 받아요.');
+    // 절의 줄을 되풀이하지 않는다
+    assert.doesNotMatch(paused.ko, /서버 알림/);
+    assert.doesNotMatch(paused.en, /server alerts are paused/i);
+    // 절 줄(settings.serverPushPaused)과 같은 말로 잇는다
+    assert.match(settingsSafety['settings.serverPushPaused'].ko, /멈춰/);
+    assert.match(paused.en, /^While they are paused,/);
+    assert.match(paused.ja, /^その間、/);
+    assert.match(paused.zh, /^在此期间，/);
+    const gone = settingsMessages['settings.patientPushGone'];
+    assert.doesNotMatch(gone.ko, /켜지 못/);
+    assert.doesNotMatch(gone.en, /turn on/i);
+    assert.doesNotMatch(gone.ja, /オンに/);
+    assert.doesNotMatch(gone.zh, /开启/);
   });
 });
 
@@ -430,19 +534,88 @@ describe('화면 부품 (원문 구조로 고정, JSX 렌더러가 없다)', () 
   const strip = (source) => source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
   const item = () => readFileSync(join(ROOT, 'components/settings/PatientPushItem.js'), 'utf8');
 
+  /** from 뒤 첫 여는 중괄호부터 짝이 맞는 닫는 중괄호까지의 본문 */
+  const bodyAt = (source, from) => {
+    const open = source.indexOf('{', from);
+    assert.ok(from >= 0 && open > from, '본문이 있다');
+    let depth = 0;
+    for (let i = open; i < source.length; i += 1) {
+      if (source[i] === '{') depth += 1;
+      else if (source[i] === '}') {
+        depth -= 1;
+        if (depth === 0) return source.slice(open + 1, i).trim();
+      }
+    }
+    throw new Error('닫는 중괄호가 없다');
+  };
+  const bodyOf = (source, marker) => {
+    const at = source.indexOf(marker);
+    assert.ok(at >= 0, `${marker} 가 있다`);
+    return bodyAt(source, at);
+  };
+  /** 누름 처리기 안에서 권한 요청·구독을 사용자 동작 밖으로 미루는 것 */
+  const DEFER = /\bthen\b|\bawait\b|\bsetTimeout\b|\bqueueMicrotask\b|\bPromise\b|\brequestAnimationFrame\b/;
+
   test('스위치는 role="switch" 이고 이름은 항목 제목이며, 켜기·다시 켜기는 누름 안에서 곧바로 부른다', () => {
     const source = strip(item());
     assert.match(source, /type="checkbox"\s+role="switch"/);
     assert.match(source, /t\('settings\.patientPushTitle'\)/);
     assert.match(source, /switchControlProps\(\{ disabled: !model\.canToggle, locked: model\.locked \}\)/);
-    // start 는 동작을 먼저 부르고(권한 요청이 사용자 동작 안에서 시작된다) 그다음 기록한다
-    const start = source.slice(source.indexOf('function start('), source.indexOf('\n  }\n', source.indexOf('function start(')));
-    assert.ok(start.indexOf('run()') > 0 && start.indexOf('run()') < start.indexOf('setStarted('), 'run() 이 setStarted 보다 먼저다');
-    assert.doesNotMatch(start, /await/);
-    assert.match(source, /start\(PUSH_USER_ACTION\.ON, turnOn\)/);
-    assert.match(source, /start\(PUSH_USER_ACTION\.RENEW, renew\)/);
+    // start 는 동작을 먼저 부르고(권한 요청이 사용자 동작 안에서 시작된다) 그다음 기록한다. 첫 문장이 run() 이다
+    const start = bodyOf(source, 'function start(kind, run)');
+    assert.match(start, /^const pending = run\(\);/, 'run() 이 본문 첫 동작이다');
+    assert.ok(start.indexOf('run()') < start.indexOf('setStarted('), 'run() 이 setStarted 보다 먼저다');
+    assert.doesNotMatch(start.slice(0, start.indexOf('run()')), DEFER);
+    // 누름 처리기는 미루지 않고 첫 동작으로 start 를 부른다
+    const onToggle = bodyOf(source, 'function onToggle(on)');
+    assert.doesNotMatch(onToggle, DEFER);
+    assert.match(onToggle, /^if \(on\) start\(PUSH_USER_ACTION\.ON, turnOn\);\s*else start\(PUSH_USER_ACTION\.OFF, turnOff\);$/);
+    const onAction = bodyOf(source, 'function onAction()');
+    assert.doesNotMatch(onAction, DEFER);
+    assert.match(
+      onAction,
+      /^if \(model\.action === PUSH_ACTION\.RELOAD\) window\.location\.reload\(\);\s*else if \(model\.action === PUSH_ACTION\.RENEW\) start\(PUSH_USER_ACTION\.RENEW, renew\);$/,
+    );
+    // 스위치의 바뀜은 곧바로 onToggle 을 부르고, 버튼은 onAction 을 부른다
+    assert.match(source, /onChange=\{\(event\) => \{\s*if \(control\.ignore\) return;\s*onToggle\(event\.target\.checked\);\s*\}\}/);
+    assert.match(source, /<Button variant="secondary" loading=\{model\.locked\} onClick=\{onAction\}>/);
+    // 동작은 start 로만 부른다. 효과(useEffect) 안에서 부르지 않는다
     assert.doesNotMatch(source, /void (turnOn|turnOff|renew)\(/);
-    assert.doesNotMatch(source, /useEffect\([^)]*\b(turnOn|renew)\b/);
+    const effects = [...source.matchAll(/useEffect\(/g)];
+    assert.ok(effects.length > 0);
+    for (const match of effects) assert.doesNotMatch(bodyAt(source, match.index), /\b(turnOn|turnOff|renew|start)\b/);
+  });
+
+  test('막힘과 잠금, 결과 칸, 모델 입력이 원문에 있다', () => {
+    const source = strip(item());
+    // 절의 시트가 열려 있거나 절이 일하는 중이면 항목 전체를 막는다
+    assert.match(source, /<section\s+className="settings-patient-push"[\s\S]*?inert=\{inert\}[\s\S]*?>/);
+    // 잠금은 disabled 대신 aria-disabled 와 누름 막기(포커스를 지킨다)
+    assert.match(source, /disabled=\{control\.disabled\}\s+aria-disabled=\{control\.ariaDisabled\}/);
+    assert.match(source, /onClick=\{\(event\) => \{\s*if \(control\.blockClick\) event\.preventDefault\(\);\s*\}\}/);
+    // 결과 줄은 실패면 alert 칸, 그 밖은 status 칸에만 들어간다
+    assert.match(source, /role="status">\s*\{model\.resultKey && !model\.resultAlert && <Line k=\{model\.resultKey\} \/>\}/);
+    assert.match(source, /role="alert">\s*\{model\.resultKey && model\.resultAlert && \(/);
+    // 모델에 보기 전용, 기기 알림 스위치, 화면이 시작한 동작을 넘긴다
+    const call = bodyOf(source, 'patientPushViewModel(');
+    assert.match(call, /readOnly: status\?\.readOnly !== false,/);
+    assert.match(call, /mainOn: prefs\?\.notifications === true,/);
+    assert.match(call, /lastAction: actionForResult\(record, state\.lastResult\),/);
+    assert.match(source, /const prefs = usePrefs\(\);/);
+  });
+
+  test('숨는 항목은 끄기 완료 줄을 절에 넘기고, 절은 그 줄을 상태 칸에 두며 포커스를 잃었으면 상태 칸으로 옮긴다', () => {
+    const source = strip(item());
+    assert.match(source, /onHidden\?\.\(model\.hiddenResultKey, /);
+    const section = strip(readFileSync(join(ROOT, 'components/settings/ServerPushSection.js'), 'utf8'));
+    const at = section.indexOf('<PatientPushItem');
+    const tag = section.slice(at, section.indexOf('/>', at));
+    assert.match(tag, /onHidden=\{itemHidden\}/);
+    const handler = bodyOf(section, 'function itemHidden(');
+    assert.match(handler, /setOutcome\(\{ key, pair: true \}\);/);
+    assert.match(handler, /if \(lostFocus\) statusRef\.current\?\.focus\(\);/);
+    // 상태 칸은 늘 있고(role="status") 포커스를 받을 수 있다
+    assert.match(section, /<div role="status" className="settings-status" ref=\{statusRef\} tabIndex=\{-1\}>/);
   });
 
   test('상태 줄은 role="status", 결과 칸은 status 와 alert 둘이 늘 있다', () => {
@@ -462,14 +635,14 @@ describe('화면 부품 (원문 구조로 고정, JSX 렌더러가 없다)', () 
     assert.equal(depthAt('<div className="ui-callout has-icon settings-patient-push-safety" role="note">'), 0);
   });
 
-  test('절은 상태 줄 아래에 항목을 두고 끄기 확인 시트가 열리면 항목을 막는다. 동의 화면에는 두지 않는다', () => {
+  test('절은 상태 줄 아래에 항목을 두고 확인 시트가 열리거나 끄기·서버 지우기가 도는 동안 항목을 막는다. 동의 화면에는 두지 않는다', () => {
     const section = strip(readFileSync(join(ROOT, 'components/settings/ServerPushSection.js'), 'utf8'));
     const at = section.indexOf('<PatientPushItem');
     assert.ok(at > 0, '항목이 있다');
     assert.ok(at > section.indexOf('view.statePair ?'), '상태 줄 아래다');
     assert.ok(at < section.indexOf('<div className="settings-push-actions">'), '끄기 버튼 위다');
     const tag = section.slice(at, section.indexOf('/>', at));
-    assert.match(tag, /inert=\{openSheet !== null\}/);
+    assert.match(tag, /inert=\{openSheet !== null \|\| busy !== null\}/);
     assert.match(tag, /enabled=\{config\.enabled\}/);
     assert.match(tag, /checked=\{config\.checked\}/);
     assert.match(tag, /watchState=\{watch\.state\}/);

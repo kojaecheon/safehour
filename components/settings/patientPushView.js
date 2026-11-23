@@ -1,9 +1,9 @@
 // 설정 '서버 알림' 절의 '앱이 닫혀 있어도 마감 알림 받기' 항목 표시 규칙
 // (docs/superpowers/plans/2026-11-18-server-push-patient-device.md Task 7, 정한 값 11·12·18·21·22·23)
 //
-//   patientPushViewModel({ enabled, checked, watchState, state, readOnly, lastAction })
+//   patientPushViewModel({ enabled, checked, watchState, state, readOnly, mainOn, lastAction })
 //     → { visible, itemState, showSwitch, switchOn, canToggle, locked, action, iosStepKeys, lineKeys, consentKeys, safetyKeys,
-//         resultKey, resultAlert }
+//         resultKey, resultAlert, hiddenResultKey }
 //   PATIENT_IOS_STEP_KEYS      아이폰 Safari 탭의 설치 안내 네 단계(A-3 단계 1~3 + 넷째 단계)
 //   PATIENT_PUSH_RESULT_LINE   실행기 결과(PUSH_RESULT)의 환자 쪽 값 → 결과 줄 문구 키
 //   PATIENT_ACTION_LABEL       버튼(PUSH_ACTION.RENEW, RELOAD) → 버튼 이름 키
@@ -13,6 +13,8 @@
 //   - 보이는 조건: 서버 알림 스위치가 켜져 있고(enabled) 지켜보기가 ON 일 때, 또는 이 계정에 켜진(끄는 중 포함) 환자 기록이 있을 때.
 //     켜진 기록이 있는데 스위치가 꺼졌다고 서버가 답했으면(checked 이고 enabled 가 아님) PAUSED 줄과 끄기만 있다. 서버가 답하지
 //     못했으면 쉬고 있다고 말하지 않는다(A-2 절의 멈춤 줄과 같은 기준). 지켜보기가 ON 이 아니면 끄는 중일 때만 보인다.
+//   - 기기 알림 스위치(prefs.notifications)가 꺼졌는데 켜진 기록이 남아 있으면(다시 맞추기가 끄기 전) 켜진 것으로 그리지 않는다
+//     (A-3 mainOn 과 같다, 부모를 끄면 자식도 꺼진다). 켜기를 누르면 기기 알림 스위치도 켠다(정한 값 12).
 //   - 상태 순서: 켜진 기록이 있으면 쉼(PAUSED), 다시 켜기(RENEW_NEEDED), 받는 중(ON). 없으면 켜는 중(WORKING), 지원 판별(차단,
 //     아이폰 둘, 지원 안 됨), 준비 확인 실패(SW_NOT_READY), 켤 수 있음(AVAILABLE). 끄는 중인데 지금 켤 수 없으면(스위치 꺼짐,
 //     지켜보기 없음) 스위치는 꺼진 채 막힌다.
@@ -22,8 +24,15 @@
 //     같은 줄을 두 번 그리지 않으므로 보기 전용 결과 줄(READ_ONLY)도 그리지 않는다. 쓰기 가능해진 뒤라면 지난 결과다.
 //   - 보관 줄, 법률 검토 전 줄(consentKeys)과 도착 비보장 줄(safetyKeys)은 보이는 동안 늘 있다(설계서 5.5, 배지 없음).
 //   - 결과 줄은 A-3 과 같은 규칙으로 지금 상태와 맞을 때만 보인다(검토 I1): 켜짐은 받는 중에서만, 끄기 완료는 스위치가 꺼졌고 끄는
-//     중이 아닐 때만, 권한 잃음은 스위치가 꺼졌을 때만, 끄는 중은 끄는 중일 때만, 서버 꺼짐은 스위치가 꺼졌다고 서버가 답한 동안만,
-//     실패는 받는 중(ON)이 아닐 때만. 상태 줄과 같은 문구면 한 번만 보인다. 모르는 값은 줄이 없다.
+//     중이 아닐 때만, 권한 잃음은 스위치가 꺼졌을 때만, 끄는 중은 끄는 중일 때만, 실패는 받는 중(ON)이 아닐 때만. 상태 줄과 같은
+//     문구면 한 번만 보인다. 모르는 값은 줄이 없다.
+//   - 서버 꺼짐(OFF)은 켜기·다시 켜기가 돌려받은 결과일 때만 실패 줄이다(화면을 연 뒤 서버 스위치가 꺼진 때, 절은 아직 켜져 있다고
+//     보일 수 있다). 바탕 길은 OFF 를 남기지 않는다. 쉼 상태 줄(settings.patientPushPaused)은 절의 멈춤 줄 뒤에 붙는 짧은 줄이라
+//     결과 줄로 쓰지 않는다.
+//   - GONE 은 다시 맞추기(동작 기록 없음)와 다시 켜기가 켜진 기록을 그대로 둔 채 남긴다. 그래서 받는 중(ON)에도 보인다. 켜기가 남긴
+//     GONE 은 기록을 쓰지 않으므로, 그 뒤 받는 중이면 다른 곳에서 켠 것이라 지난 결과다.
+//   - 화면이 시작한 끄기가 끄기 완료로 끝나 항목이 숨으면(쉼에서 끔 등) 항목 안에 결과 줄을 그릴 자리가 없다. 그 줄을 hiddenResultKey
+//     로 주고 화면이 절의 상태 칸에 둔다(포커스도 그리로 옮긴다).
 //   - 실패 문구는 켜기 기준이다. 화면이 끄기를 시작했는데 기록이 켜진 채 실패하면(기록 쓰기 실패 등) 끄기 실패 줄을 쓴다
 //     (lastAction, A-3 actionForResult 와 같은 맞추기).
 //   - 실패는 role="alert", 나머지는 role="status" 로 알린다(resultAlert).
@@ -57,6 +66,7 @@ export const PATIENT_PAIR_KEYS = new Set([
   'settings.patientPushPermissionLost',
   'settings.patientPushNoGuarantee',
   'settings.patientPushStored',
+  'settings.patientPushRenewNeeded',
 ]);
 
 /** 버튼 이름 */
@@ -74,7 +84,7 @@ export const PATIENT_PUSH_RESULT_LINE = Object.freeze({
   [PUSH_RESULT.FAILED]: 'settings.patientPushFailed',
   [PUSH_RESULT.RATE_LIMITED]: 'settings.patientPushRateLimited',
   [PUSH_RESULT.NETWORK]: 'settings.patientPushNetwork',
-  [PUSH_RESULT.OFF]: 'settings.patientPushPaused',
+  [PUSH_RESULT.OFF]: 'settings.patientPushServerOff',
   [PUSH_RESULT.GONE]: 'settings.patientPushGone',
   [PUSH_RESULT.UNAVAILABLE]: 'settings.patientPushUnavailable',
   // 절이 같은 안내 줄을 이미 보여 그리지 않는다(위 정한 것)
@@ -88,7 +98,10 @@ export const PATIENT_PUSH_RESULT_LINE = Object.freeze({
 const OFF_FAILED_KEY = 'guardian.pushOffFailed';
 const OFF_PENDING_KEY = 'settings.patientPushOffPending';
 
-/** 켜기·다시 켜기의 실패와 막힘. 받는 중(ON)이 아닐 때만 맞다 */
+/** 숨은 항목이 절의 상태 칸에 남기는 끄기 완료 줄 */
+const OFF_DONE_KEY = 'settings.patientPushOffDone';
+
+/** 켜기·다시 켜기의 실패와 막힘. 받는 중(ON)이 아닐 때만 맞다(서버 꺼짐과 GONE 은 resultFits 의 예외) */
 const FAILURE_RESULTS = new Set([
   PUSH_RESULT.DENIED,
   PUSH_RESULT.UNSUPPORTED,
@@ -98,7 +111,11 @@ const FAILURE_RESULTS = new Set([
   PUSH_RESULT.NETWORK,
   PUSH_RESULT.GONE,
   PUSH_RESULT.UNAVAILABLE,
+  PUSH_RESULT.OFF,
 ]);
+
+/** 서버 꺼짐(OFF)을 돌려받는 사용자 동작 */
+const TURN_ON_ACTIONS = new Set([PUSH_USER_ACTION.ON, PUSH_USER_ACTION.RENEW]);
 
 /** 실패나 경고라서 role="alert" 로 알리는 결과 */
 const ALERT_RESULTS = new Set([...FAILURE_RESULTS, PUSH_RESULT.PERMISSION_LOST]);
@@ -113,7 +130,7 @@ const STATE_LINES = Object.freeze({
   WORKING: Object.freeze(['guardian.pushWorking']),
   ON: Object.freeze(['settings.patientPushOn']),
   PAUSED: Object.freeze(['settings.patientPushPaused']),
-  RENEW_NEEDED: Object.freeze(['guardian.pushRenew']),
+  RENEW_NEEDED: Object.freeze(['settings.patientPushRenewNeeded']),
 });
 
 const STATE_ACTION = Object.freeze({
@@ -140,6 +157,7 @@ const HIDDEN_MODEL = Object.freeze({
   safetyKeys: Object.freeze([]),
   resultKey: null,
   resultAlert: false,
+  hiddenResultKey: null,
 });
 
 /** 켜진 기록이 없을 때 켤 수 있는 자리의 상태 */
@@ -162,17 +180,26 @@ function offStateOf(state, offPending) {
   return PUSH_ITEM_STATE.AVAILABLE;
 }
 
+/** 숨은 항목의 모델. 화면이 시작한 끄기가 끄기 완료로 끝났으면 절에 남길 줄을 함께 준다 */
+function hiddenModel(lastResult, lastAction) {
+  if (lastAction !== PUSH_USER_ACTION.OFF || lastResult !== PUSH_RESULT.OFF_DONE) return HIDDEN_MODEL;
+  return { ...HIDDEN_MODEL, hiddenResultKey: OFF_DONE_KEY };
+}
+
 /**
  * 결과 줄이 지금 상태에 맞는가(A-3 검토 I1 과 같은 규칙, 위 정한 것)
  * @param {string | null | undefined} lastResult
- * @param {{ itemState: string, switchOn: boolean, offPending: boolean, paused: boolean }} view
+ * @param {{ itemState: string, switchOn: boolean, offPending: boolean, lastAction: string | null }} view
  */
-function resultFits(lastResult, { itemState, switchOn, offPending, paused }) {
+function resultFits(lastResult, { itemState, switchOn, offPending, lastAction }) {
   if (lastResult === PUSH_RESULT.ON) return itemState === PUSH_ITEM_STATE.ON;
   if (lastResult === PUSH_RESULT.OFF_DONE) return !switchOn && !offPending;
   if (lastResult === PUSH_RESULT.PERMISSION_LOST) return !switchOn;
   if (lastResult === PUSH_RESULT.OFF_PENDING) return offPending;
-  if (lastResult === PUSH_RESULT.OFF) return paused;
+  // 서버 꺼짐은 켜기·다시 켜기가 돌려받았을 때만(바탕 길은 남기지 않는다)
+  if (lastResult === PUSH_RESULT.OFF) return TURN_ON_ACTIONS.has(lastAction) && itemState !== PUSH_ITEM_STATE.ON;
+  // 켜진 기록을 그대로 둔 채 남은 GONE(다시 맞추기, 다시 켜기)은 받는 중에도 맞다
+  if (lastResult === PUSH_RESULT.GONE && lastAction !== PUSH_USER_ACTION.ON) return true;
   if (FAILURE_RESULTS.has(lastResult)) return itemState !== PUSH_ITEM_STATE.ON;
   // READ_ONLY 는 절의 안내 줄이 같은 말을 한다. 모르는 값은 맞지 않는다
   return false;
@@ -185,17 +212,19 @@ function resultFits(lastResult, { itemState, switchOn, offPending, paused }) {
  * @param {'ON'|'REPLACED'|'NONE'} args.watchState  useGuardianWatch().state
  * @param {object | null | undefined} args.state  실행기 상태(usePatientPush().state, IDLE_PATIENT_STATE 모양)
  * @param {boolean} args.readOnly  저장소 보기 전용(false 일 때만 쓰기 가능으로 본다)
+ * @param {boolean} [args.mainOn]  기기 알림 스위치(prefs.notifications). false 면 켜진 기록을 켜진 것으로 그리지 않는다
  * @param {string | null} [args.lastAction]  지금 결과 줄을 만든 사용자 동작(actionForResult). 다시 맞추기의 결과면 null
  */
-export function patientPushViewModel({ enabled, checked, watchState, state, readOnly, lastAction = null } = {}) {
+export function patientPushViewModel({ enabled, checked, watchState, state, readOnly, mainOn, lastAction = null } = {}) {
   if (!state || typeof state !== 'object') return HIDDEN_MODEL;
-  const on = state.on === true;
+  const lastResult = state.lastResult;
+  const on = state.on === true && mainOn !== false;
   const offPending = !on && state.offPending === true;
   const watchOn = watchState === 'ON';
   const serverOn = enabled === true;
   const paused = checked === true && !serverOn;
-  if (!watchOn && !offPending) return HIDDEN_MODEL;
-  if (!on && !offPending && !serverOn) return HIDDEN_MODEL;
+  if (!watchOn && !offPending) return hiddenModel(lastResult, lastAction);
+  if (!on && !offPending && !serverOn) return hiddenModel(lastResult, lastAction);
 
   const canTurnOn = serverOn && watchOn;
   let itemState;
@@ -216,12 +245,11 @@ export function patientPushViewModel({ enabled, checked, watchState, state, read
 
   let resultKey = null;
   let resultAlert = false;
-  const lastResult = state.lastResult;
   const offFailed = lastAction === PUSH_USER_ACTION.OFF && switchOn && (FAILURE_RESULTS.has(lastResult) || lastResult === PUSH_RESULT.READ_ONLY);
   if (offFailed) {
     resultKey = OFF_FAILED_KEY;
     resultAlert = true;
-  } else if (resultFits(lastResult, { itemState, switchOn, offPending, paused })) {
+  } else if (resultFits(lastResult, { itemState, switchOn, offPending, lastAction })) {
     resultKey = PATIENT_PUSH_RESULT_LINE[lastResult] ?? null;
     resultAlert = ALERT_RESULTS.has(lastResult);
   }
@@ -244,5 +272,6 @@ export function patientPushViewModel({ enabled, checked, watchState, state, read
     safetyKeys: [...PATIENT_SAFETY_KEYS],
     resultKey,
     resultAlert,
+    hiddenResultKey: null,
   };
 }

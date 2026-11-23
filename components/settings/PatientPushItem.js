@@ -3,9 +3,11 @@
 // 설정 '서버 알림' 절의 '앱이 닫혀 있어도 마감 알림 받기' 항목
 // (docs/superpowers/plans/2026-11-18-server-push-patient-device.md Task 7, 정한 값 11·12·21·22·23)
 //
-//   <PatientPushItem status={status} enabled={config.enabled} checked={config.checked} watchState={watch.state} inert={…} />
+//   <PatientPushItem status={status} enabled={config.enabled} checked={config.checked} watchState={watch.state} inert={…}
+//                    onHidden={(key, lostFocus) => …} />
 //
-// 실행기 훅(usePatientPush)을 부르는 화면 파일은 이 파일 하나다. 무엇을 그릴지는 patientPushViewModel 이 정한다.
+// 실행기 훅(usePatientPush)을 부르고 기기 설정(prefs.notifications)을 읽는 화면 파일은 이 파일 하나다. 무엇을 그릴지는
+// patientPushViewModel 이 정한다.
 //
 // 정한 것
 //   - 켜기와 다시 켜기는 누름 처리기 안에서 곧바로 부른다(사이에 await 나 상태 갱신이 없다). 권한 요청과 구독은 사용자 동작 안에서만
@@ -19,10 +21,16 @@
 //     제목(tabIndex -1), 스위치가 있으면 그 스위치로 옮긴다. 사용자가 다른 곳으로 옮긴 뒤면 건드리지 않는다(A-3 검토 Minor 3).
 //   - 상태 줄은 role="status", 결과 줄은 성공·안내는 role="status", 실패는 role="alert" 이고 두 칸은 늘 있다.
 //   - 보관 줄과 법률 검토 전 줄, 도착 비보장 줄(안내 상자)은 보이는 동안 늘 있다. settings safety 블록의 문장은 두 언어로 그린다.
-//   - 절의 끄기 확인 시트가 열려 있으면 절이 inert 를 넘겨 항목도 막는다.
+//   - 기기 알림 스위치가 꺼져 있으면 켜진 기록을 켜진 것으로 그리지 않는다(mainOn, A-3 GuardianPushItem 과 같은 값).
+//   - 화면이 시작한 끄기가 끄기 완료로 끝나 항목이 숨으면(쉼에서 끔 등) 누른 스위치가 사라지고 결과 줄을 그릴 자리도 없다. 그 줄
+//     (hiddenResultKey)을 끄기마다 한 번 onHidden 으로 절에 넘긴다. 절은 그 줄을 상태 칸(role="status")에 두고, 포커스가 몸통으로
+//     떨어졌으면(lostFocus) 그 칸으로 옮긴다. 실행기 상태와 끄기 기록(then)이 다른 그림에서 바뀔 수 있어 숨은 첫 그림이 아니라
+//     끄기 기록이 끝난 그림에서 넘긴다. 항목이 보이는 동안 끝난 끄기는 항목이 결과 줄을 스스로 보였으므로 넘기지 않는다.
+//   - 절의 확인 시트가 열려 있거나 절의 끄기·서버 지우기가 도는 동안에는 절이 inert 를 넘겨 항목도 막는다.
 //   - watchId, 쓰기 토큰, 구독 주소를 화면에 보이거나 기록하지 않는다(실행기 상태에 들어 있지 않다).
 
 import { useEffect, useId, useRef, useState } from 'react';
+import { usePrefs } from '@/components/cards/useDeviceData.js';
 import { usePatientPush } from '@/lib/notify/useGuardianPush.js';
 import { useLang } from '../LanguageProvider.js';
 import { Button, Icon } from '../ui/index.js';
@@ -43,16 +51,20 @@ function Line({ k }) {
  * @param {boolean} props.enabled   서버 알림 스위치(useServerPushConfig().enabled)
  * @param {boolean} props.checked   서버가 답했는가(useServerPushConfig().checked)
  * @param {'ON'|'REPLACED'|'NONE'} props.watchState  useGuardianWatch().state
- * @param {boolean} [props.inert]   절의 확인 시트가 열려 있으면 누를 수 없게 한다
+ * @param {boolean} [props.inert]   절의 확인 시트가 열려 있거나 절이 일하는 중이면 누를 수 없게 한다
+ * @param {(key: string, lostFocus: boolean) => void} [props.onHidden]  끄기로 항목이 숨었을 때 절에 남길 끝난 줄
  */
-export default function PatientPushItem({ status, enabled, checked, watchState, inert = false }) {
+export default function PatientPushItem({ status, enabled, checked, watchState, inert = false, onHidden }) {
   const { t } = useLang();
   const { state, turnOn, turnOff, renew } = usePatientPush();
+  const prefs = usePrefs();
   const baseId = useId();
   const headingRef = useRef(null);
   const switchRef = useRef(null);
   /** 항목 안에서 마지막으로 포커스를 받은 부품 */
   const lastFocused = useRef(null);
+  /** 절에 넘겼거나 항목이 스스로 보인 끄기 기록(같은 끄기를 두 번 넘기지 않는다) */
+  const reported = useRef(null);
 
   // 마지막으로 시작한 사용자 동작. 계정이 바뀌면 지운다(렌더 중 한 번 바로잡는다)
   const scope = status?.accountKey ?? null;
@@ -86,8 +98,23 @@ export default function PatientPushItem({ status, enabled, checked, watchState, 
     watchState,
     state,
     readOnly: status?.readOnly !== false,
+    mainOn: prefs?.notifications === true,
     lastAction: actionForResult(record, state.lastResult),
   });
+
+  // 끄기로 항목이 숨었으면 끝난 줄을 절에 넘긴다(끄기마다 한 번). 보이는 동안 끝난 끄기는 항목이 결과 줄을 보였다
+  useEffect(() => {
+    if (!record?.done || reported.current === record) return;
+    if (model.visible) {
+      reported.current = record;
+      return;
+    }
+    if (!model.hiddenResultKey) return;
+    reported.current = record;
+    const active = document.activeElement;
+    onHidden?.(model.hiddenResultKey, !active || active === document.body);
+  });
+
   if (!model.visible) return null;
 
   const titleId = `${baseId}-title`;
