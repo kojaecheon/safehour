@@ -2734,6 +2734,43 @@ describe('환자 마감 알림', () => {
     assert.equal(stale.runner.getState(W1).renewNeeded, true);
   });
 
+  test('환자 다시 켜기 표시는 끄기와 지금 키로 켜기 뒤 다음 다시 맞추기를 기다리지 않고 내려간다', async () => {
+    // 옛 키 환자 기록으로 다시 켜기 표시가 선 채 끄고(200 은 OFF_DONE, 400 은 OFF_LOCAL) 다시 켠다. 새 기록은 지금 키다
+    for (const [reply, result] of [
+      [200, PUSH_RESULT.OFF_DONE],
+      [400, PUSH_RESULT.OFF_LOCAL],
+    ]) {
+      const t = setupPatient({ patient: { vapidKey: VAPID_OLD }, existing: { endpoint: E_EXISTING, key: VAPID } });
+      await t.runner.reconcile();
+      assert.equal(t.runner.getPatientState().renewNeeded, true, String(reply));
+      t.server.reply.unremind = () => reply;
+      assert.equal(await t.runner.turnOffPatient(), result, String(reply));
+      assert.equal(await t.runner.turnOnPatient(), PUSH_RESULT.ON, String(reply));
+      assert.deepEqual(t.store.readPatientPush(), patientRecord({ endpointHash: hashOf(freshEndpoint(1)) }), String(reply));
+      const state = t.runner.getPatientState();
+      assert.deepEqual([state.on, state.renewNeeded], [true, false], String(reply));
+    }
+
+    // 끄기로 기록이 사라진 뒤 다른 탭이 지금 키로 켜면, 그 알림으로 도는 다시 맞추기가 끝나기 전에도 다시 켜기가 아니다
+    // (보호자 구독이 브라우저 구독을 쓰고 있어 끄기가 브라우저 구독을 지우지 않는다)
+    const other = setupPatient({
+      copies: [{ watchId: W1 }],
+      subs: [subRecord(W1)],
+      patient: { vapidKey: VAPID_OLD },
+      existing: { endpoint: E_EXISTING, key: VAPID },
+    });
+    other.runner.start();
+    await other.runner.idle();
+    assert.equal(other.runner.getPatientState().renewNeeded, true);
+    assert.equal(await other.runner.turnOffPatient(), PUSH_RESULT.OFF_DONE);
+    assert.equal(other.store.writePatientPush(patientRecord()).ok, true);
+    const state = other.runner.getPatientState();
+    assert.deepEqual([state.on, state.renewNeeded], [true, false]);
+    await other.runner.idle();
+    assert.equal(other.runner.getPatientState().renewNeeded, false);
+    other.runner.stop();
+  });
+
   test('turnOnPatient: 보호자 구독이 쓰는 브라우저 구독을 그대로 다시 쓴다(subscribe 0회)', async () => {
     const t = setupPatient({ copies: [{ watchId: W1 }], subs: [subRecord(W1)], existing: { endpoint: E_EXISTING, key: VAPID } });
     assert.equal(await t.runner.turnOnPatient(), PUSH_RESULT.ON);
@@ -3206,6 +3243,27 @@ describe('환자 마감 알림', () => {
     assert.equal(await leaving.runner.renew(), PUSH_RESULT.UNAVAILABLE);
     assert.deepEqual(pick(leaving.events, ['subscribe', 'unsubscribe']), []);
     assert.deepEqual(leaving.server.of('remind'), []);
+  });
+
+  test('renew 뒤 다시 켜기 표시: 보호자 구독만 옛 키로 남으면 보호자 항목만 다시 켜기이고 지금 키로 다시 보낸 환자 항목은 아니다', async () => {
+    const old = { vapidKey: VAPID_OLD, endpointHash: hashOf(E_OLD) };
+    // 보호자 구독이 gone 에 있어 다시 POST 대상이 아니거나, 보호자 다시 POST 가 닿지 않아 옛 키 그대로 남는다
+    const cases = [
+      ['gone', (t) => assert.equal(t.store.writeGuardianPush({ subs: [subRecord(W1, old)], status: [], gone: [W1] }).ok, true)],
+      ['network', (t) => t.server.once('subscribe', 'network')],
+    ];
+    for (const [name, arrange] of cases) {
+      const t = setupPatient({ copies: [{ watchId: W1 }], subs: [subRecord(W1, old)], patient: old, existing: { endpoint: E_OLD, key: VAPID_OLD } });
+      arrange(t);
+      await t.runner.reconcile();
+      assert.equal(t.runner.getPatientState().renewNeeded, true, name);
+      await t.runner.renew();
+      assert.deepEqual(t.store.readPatientPush(), patientRecord({ endpointHash: hashOf(freshEndpoint(1)) }), name);
+      assert.equal(t.store.readGuardianPush().subs[0].vapidKey, VAPID_OLD, name);
+      assert.equal(t.runner.getState(W1).renewNeeded, true, `${name}: 보호자 항목은 보호자 계획과 환자 계획의 논리합 그대로다`);
+      const state = t.runner.getPatientState();
+      assert.deepEqual([state.on, state.renewNeeded, state.lastResult], [true, false, PUSH_RESULT.ON], name);
+    }
   });
 
   test('보호자 다시 받기가 새 브라우저 구독을 만들면 켜진 환자 기록도 다시 맞추기가 새 주소로 다시 POST 한다', async () => {

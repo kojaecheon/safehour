@@ -879,6 +879,13 @@ test('deleteSubIfId 는 그 역할의 저장된 구독 subId 가 같을 때만 �
   await ctx.kv.exec([['SET', ctx.keys.patientSub(watchKey), 'not json']]);
   assert.equal(await deleteSubIfId(ctx, watchKey, patient.subId, { role: SUB_ROLE.PATIENT }), false);
 
+  // 판(v)이 1 이 아니면 subId 가 같아도 지우지 않는다(readSub 가 읽지 않는 모양이다)
+  for (const v of [2, undefined]) {
+    await ctx.kv.exec([['SET', ctx.keys.patientSub(watchKey), JSON.stringify({ v, subId: patient.subId, sealed: 'x' })]]);
+    assert.equal(await deleteSubIfId(ctx, watchKey, patient.subId, { role: SUB_ROLE.PATIENT }), false, String(v));
+    assert.equal(await patientSubExists(ctx, watchKey), true, String(v));
+  }
+
   // 모르는 역할은 저장소에 닿기 전에 던진다
   batches.length = 0;
   await assert.rejects(deleteSubIfId(ctx, watchKey, patient.subId, { role: 'Patient' }), TypeError);
