@@ -137,7 +137,7 @@ export const safety = {
    */
   'notifications.serverPatientReminder': {
     ko: "복귀 마감 {time}이에요. 돌아왔다면 앱을 열어 '돌아왔어요'를 눌러 주세요",
-    en: "It's your {time} return time. If you're back, open the app and tap 'I’m back'",
+    en: "It's your {time} return time. If you're back, open the app and tap “I’m back”",
     ja: '戻り期限の{time}です。戻っていたらアプリを開いて「戻りました」を押してください',
     zh: '现在是{time}返回截止时间。如果已返回，请打开应用并点按“我已返回”',
   },

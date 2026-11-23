@@ -24,6 +24,7 @@ import {
 } from '../lib/server/watch/records.js';
 import { dedupIdOf, newSubId, ownerHashOf, rateKeyOf, topicOf, watchKeyOf, writeHashOf } from '../lib/server/watch/keys.js';
 import { countRate } from '../lib/server/watch/limits.js';
+import { KvError } from '../lib/server/watch/kv.js';
 import { markBack, putDeadlines, registerWatch } from '../lib/server/watch/patient.js';
 import { translate } from '../src/i18n/index.js';
 import { IDS, SECRET, subscriptionFixture, testCtx } from './watch-fixtures.js';
@@ -114,6 +115,16 @@ function raceBefore(ctx, match, race) {
 
 /** 명령 하나가 그 필드 이름을 인자로 담는가 */
 const touches = (commands, field) => commands.some((c) => c.slice(2).includes(field));
+
+/**
+ * 같은 마감의 보호자 표시를 '보내는 중'으로 둔다: 걸림(a:)은 armPending 이 건 m1, 보낼 권리(p:)는 '1'.
+ * 환자 줄이 역할을 잃고 보호자 필드를 지우면 assertGuardianKept 가 잡는다.
+ */
+async function markGuardianSending(ctx, watchKey) {
+  assert.equal(await claimDayField(ctx, watchKey, TODAY, DAY_FIELD.pushed('14:30')), true);
+}
+const assertGuardianKept = (day, label) =>
+  assert.deepEqual([day.armed, day.claimed, day.pushed], [{ '14:30': 'm1' }, ['14:30'], []], label);
 
 // ---- 예약 걸기 ----
 
@@ -351,21 +362,25 @@ test('processDue 환자: 마감 30초 전보다 이르면 SKIP_EARLY 이고 다�
 });
 
 test('processDue 환자: 확인됨, 함께 있음, 마감 + 60분 지남, 환자 구독 없음은 보내지 않는다', async () => {
+  // patientArmed: 판정표에서 걸림 지움(r:)은 함께 있음과 환자 구독 없음뿐이다. 확인됨·늦음은 r: 를 남긴다
   const cases = [
     {
       expect: { outcome: DUE_OUTCOME.SKIP_CONFIRMED, retry: false },
+      patientArmed: { '14:30': 'm2' },
       async prepare(ctx, watchKey) {
         await setDayField(ctx, watchKey, TODAY, DAY_FIELD.confirmed('14:30'), '1');
       },
     },
     {
       expect: { outcome: DUE_OUTCOME.SKIP_MUTED, retry: false },
+      patientArmed: {},
       async prepare(ctx, watchKey) {
         await setDayField(ctx, watchKey, TODAY, DAY_FIELD.muted, '1');
       },
     },
     {
       expect: { outcome: DUE_OUTCOME.SKIP_LATE, retry: false },
+      patientArmed: { '14:30': 'm2' },
       async prepare(ctx) {
         ctx.clock.set('2026-11-20T06:30:00Z');
       },
@@ -373,12 +388,13 @@ test('processDue 환자: 확인됨, 함께 있음, 마감 + 60분 지남, 환자
     {
       // 보호자 구독은 있어도 환자 구독이 없다
       expect: { outcome: DUE_OUTCOME.SKIP_NO_SUB, retry: false },
+      patientArmed: {},
       async prepare(ctx, watchKey) {
         await deleteSub(ctx, watchKey, { role: PATIENT });
       },
     },
   ];
-  for (const { expect, prepare } of cases) {
+  for (const { expect, patientArmed, prepare } of cases) {
     const ctx = testCtx();
     const { watchKey } = await seed(ctx);
     await armPending(ctx, watchKey, [TODAY]);
@@ -388,6 +404,7 @@ test('processDue 환자: 확인됨, 함께 있음, 마감 + 60분 지남, 환자
     assert.equal(ctx.push.sent.length, 0, expect.outcome);
     const day = await readDay(ctx, watchKey, TODAY);
     assert.deepEqual([day.patientPushed, day.patientClaimed], [[], []], expect.outcome);
+    assert.deepEqual(day.patientArmed, patientArmed, expect.outcome);
     // 보호자 걸림은 그대로다
     assert.deepEqual(Object.keys(day.armed), ['14:30'], expect.outcome);
   }
@@ -513,6 +530,137 @@ test('processDue 환자 보냄은 보호자 p: 와 k: 를 건드리지 않는다
   assert.equal(sentTo(ctx, guardianEndpoint).length, 1);
   assert.equal(JSON.parse(sentTo(ctx, guardianEndpoint)[0].payload).tag, 'sh-watch-2026-11-20-14:30');
   assert.equal(JSON.parse(sentTo(ctx, patientEndpoint)[0].payload).tag, 'sh-back-2026-11-20-14:30');
+});
+
+test('processDue 환자: 보내지 못한 결과(RETRY 5xx, CAPPED, REJECTED, 보내기 중 저장소 오류)는 n: 를 지우고 보호자 p:·a: 는 그대로이며 r: 와 retry 값이 맞다', async () => {
+  // 판정표(보호자 줄과 같은 규칙): 넷 다 권리(n:)만 돌려놓고 걸림(r:)은 남긴다. RETRY 만 다시 부르게 하고(retry 참),
+  // SKIP_CAP·SEND_REJECTED 는 다시 부르지 않는다. 보내기 중 저장소 오류는 권리를 돌려놓고 다시 던진다(처리기가 503 으로 바꾼다)
+  const isRateRead = (batch) => batch.some((c) => c[0] === 'GET' && String(c[1]).includes(':r:'));
+  const cases = [
+    {
+      name: 'RETRY',
+      expect: { outcome: DUE_OUTCOME.RETRY, retry: true, statusClass: '5xx' },
+      prepare(ctx) {
+        ctx.push.outcome = 'RETRY';
+      },
+    },
+    {
+      name: 'SKIP_CAP',
+      expect: { outcome: DUE_OUTCOME.SKIP_CAP, retry: false },
+      async prepare(ctx, watchKey) {
+        for (let i = 0; i < 20; i += 1) await countRate(ctx, 'patientPush', watchKey);
+      },
+    },
+    {
+      name: 'SEND_REJECTED',
+      expect: { outcome: DUE_OUTCOME.SEND_REJECTED, retry: false, statusClass: '4xx' },
+      prepare(ctx) {
+        ctx.push.outcome = 'REJECTED';
+      },
+    },
+    {
+      name: '보내기 중 저장소 오류',
+      expect: null,
+      prepare(ctx) {
+        // 권리를 얻은 뒤 보내기의 횟수 보기(계수기 GET)에서 한 번 실패한다
+        const inner = ctx.kv;
+        let failOnce = true;
+        ctx.kv = {
+          async exec(batch) {
+            if (failOnce && isRateRead(batch)) {
+              failOnce = false;
+              throw new KvError('KV_UNAVAILABLE');
+            }
+            return inner.exec(batch);
+          },
+        };
+      },
+    },
+  ];
+  for (const c of cases) {
+    const ctx = testCtx();
+    const { watchKey, guardianEndpoint } = await seed(ctx);
+    await armPending(ctx, watchKey, [TODAY]);
+    await markGuardianSending(ctx, watchKey);
+    ctx.clock.set(PATIENT_FIRE);
+    await c.prepare(ctx, watchKey);
+    if (c.expect) assert.deepEqual(await processDue(ctx, patientDue(watchKey)), c.expect, c.name);
+    else await assert.rejects(processDue(ctx, patientDue(watchKey)), KvError, c.name);
+    assert.equal(sentTo(ctx, guardianEndpoint).length, 0, c.name);
+    const day = await readDay(ctx, watchKey, TODAY);
+    assert.deepEqual([day.patientPushed, day.patientClaimed], [[], []], `${c.name}: n: 를 지운다`);
+    assert.deepEqual(day.patientArmed, { '14:30': 'm2' }, `${c.name}: r: 는 남긴다`);
+    assertGuardianKept(day, `${c.name}: 보호자 표시는 그대로다`);
+  }
+});
+
+test('processDue 환자: 마감이 목록에서 빠지면(처음 읽을 때, 권리를 얻은 뒤 다시 읽을 때) r:·n: 를 지우고 보호자 a: 는 그대로다', async () => {
+  // replaceDays 는 빠진 마감의 표시를 함께 지우므로 목록 필드만 바꿔, 표시가 남은 채 마감이 빠진 상태를 만든다
+  const dropDeadline = (ctx, watchKey) =>
+    setDayField(ctx, watchKey, TODAY, DAY_FIELD.deadlines, JSON.stringify(['18:00']));
+  const isPatientClaim = (batch) =>
+    batch.some((c) => c[0] === 'HSETNX' && c[2] === DAY_FIELD.patientPushed('14:30'));
+  const cases = [
+    { name: '처음 읽을 때', prepare: dropDeadline },
+    {
+      name: '권리를 얻은 뒤 다시 읽을 때',
+      prepare(ctx, watchKey) {
+        raceBefore(ctx, isPatientClaim, (plain) => dropDeadline(plain, watchKey));
+      },
+    },
+  ];
+  for (const c of cases) {
+    const ctx = testCtx();
+    const { watchKey } = await seed(ctx);
+    await armPending(ctx, watchKey, [TODAY]);
+    await markGuardianSending(ctx, watchKey);
+    ctx.clock.set(PATIENT_FIRE);
+    await c.prepare(ctx, watchKey);
+    assert.deepEqual(
+      await processDue(ctx, patientDue(watchKey)),
+      { outcome: DUE_OUTCOME.SKIP_CHANGED, retry: false },
+      c.name,
+    );
+    assert.equal(ctx.push.sent.length, 0, c.name);
+    const day = await readDay(ctx, watchKey, TODAY);
+    assert.deepEqual(day.deadlines, ['18:00'], c.name);
+    assert.deepEqual(
+      [day.patientArmed, day.patientPushed, day.patientClaimed],
+      [{}, [], []],
+      `${c.name}: r:·n: 를 지운다`,
+    );
+    assertGuardianKept(day, `${c.name}: 보호자 표시는 그대로다`);
+  }
+});
+
+test('processDue 환자: 보낸 뒤 n: 를 s 로 쓰는 저장소 실패에도 SENT 이고 던지지 않는다', async () => {
+  const ctx = testCtx();
+  const { watchKey, patientEndpoint } = await seed(ctx);
+  await armPending(ctx, watchKey, [TODAY]);
+  await markGuardianSending(ctx, watchKey);
+  ctx.clock.set(PATIENT_FIRE);
+  const isMarkSent = (batch) => batch.some((c) => c[0] === 'HSET' && c[2] === DAY_FIELD.patientPushed('14:30'));
+  const inner = ctx.kv;
+  ctx.kv = {
+    async exec(batch) {
+      if (isMarkSent(batch)) throw new KvError('KV_UNAVAILABLE');
+      return inner.exec(batch);
+    },
+  };
+  assert.deepEqual(await processDue(ctx, patientDue(watchKey)), {
+    outcome: DUE_OUTCOME.SENT,
+    retry: false,
+    statusClass: '2xx',
+  });
+  ctx.kv = inner;
+  assert.equal(sentTo(ctx, patientEndpoint).length, 1);
+  const day = await readDay(ctx, watchKey, TODAY);
+  // 's' 를 쓰지 못해 n: 는 '1'(보내는 중)로 남는다. 다시 걸지도 다시 보내지도 않는다
+  assert.deepEqual([day.patientPushed, day.patientClaimed], [[], ['14:30']]);
+  assert.deepEqual(day.patientArmed, { '14:30': 'm2' });
+  assertGuardianKept(day, '보호자 표시는 그대로다');
+  assert.deepEqual(await processDue(ctx, patientDue(watchKey)), { outcome: DUE_OUTCOME.SKIP_DUP, retry: false });
+  assert.equal(ctx.push.sent.length, 1);
 });
 
 test('processDue 환자: 스위치가 꺼져 있으면 SKIP_OFF', async () => {

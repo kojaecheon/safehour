@@ -49,8 +49,11 @@ const NEW_KEYS = [
   'notifications.serverDeviceChanged',
   'notifications.serverPatientReminder',
 ];
-/** 보호자 기기로 가는 종류. 환자 기기로 가는 PATIENT_REMINDER 는 url·tag 가 다르다(환자 기기 푸시 계획 정한 값 10) */
-const GUARDIAN_KINDS = [PUSH_KIND.OVERDUE, PUSH_KIND.CONFIRMED, PUSH_KIND.DEVICE_CHANGED];
+/**
+ * 보호자 기기로 가는 종류. 환자 기기로 가는 PATIENT_REMINDER 는 url·tag 가 다르다(환자 기기 푸시 계획 정한 값 10).
+ * PUSH_KIND 에서 PATIENT_REMINDER 만 빼, 보호자 종류가 늘어도 시험에서 빠지지 않게 한다
+ */
+const GUARDIAN_KINDS = Object.values(PUSH_KIND).filter((k) => k !== PUSH_KIND.PATIENT_REMINDER);
 /** 환자 마감 알림 본문 금지어(네 언어). 잠금 화면에 그대로 뜬다 */
 const PATIENT_FORBIDDEN = {
   ko: /환자|병원|숙소|안전/,
