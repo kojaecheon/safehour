@@ -18,7 +18,15 @@ import { fileURLToPath } from 'node:url';
 
 import { PLAN_LANGS } from '../lib/server/itinerary-request.js';
 import { SUB_ID_RE as SERVER_SUB_ID_RE } from '../lib/server/watch/keys.js';
-import { normalizeMute, normalizeStatus, normalizeSubscribe, normalizeUnsubscribe } from '../lib/server/watch/requests.js';
+import {
+  normalizeMute,
+  normalizeRemind,
+  normalizeStatus,
+  normalizeSubscribe,
+  normalizeUnremind,
+  normalizeUnsubscribe,
+} from '../lib/server/watch/requests.js';
+import { WRITE_TOKEN_RE as SERVER_WRITE_TOKEN_RE } from '../lib/server/watch/keys.js';
 import { toBase64Url } from '../src/guardian/crypto.js';
 import * as guardian from '../src/guardian/index.js';
 import {
@@ -30,8 +38,10 @@ import {
   readMuteData,
   readStatusData,
   readSubscribeData,
+  remindRequest,
   statusRequest,
   subscribeRequest,
+  unremindRequest,
   unsubscribeRequest,
 } from '../src/guardian/pushRequests.js';
 import { LANGS } from '../src/i18n/index.js';
@@ -39,6 +49,7 @@ import { IDS } from './watch-fixtures.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const WATCH_ID = IDS.watchId;
+const WRITE_TOKEN = IDS.writeToken;
 /** 형식에 맞는 고정 구독 id(테스트 전용, 22자) */
 const SUB_ID = 'SUBidFixture_0123456-a';
 /** 허용 목록 안의 테스트 주소(실제 구독 주소가 아니다) */
@@ -219,6 +230,100 @@ describe('해지·상태 조회·함께 있음 요청', () => {
   });
 });
 
+describe('환자 마감 알림 요청', () => {
+  test('remindRequest 는 POST /api/watch/remind 이고 본문 키가 watchId, writeToken, subscription, lang 넷뿐이며 expirationTime 을 버린다', () => {
+    const request = remindRequest({
+      watchId: WATCH_ID,
+      writeToken: WRITE_TOKEN,
+      subscription: { ...subscriptionJson({ expirationTime: 1_800_000_000_000 }), extra: 'x', keys: { p256dh: P256DH, auth: AUTH, other: 'y' } },
+      lang: 'zh',
+      subId: SUB_ID,
+      lat: 37.5,
+    });
+    assert.deepEqual(request, {
+      method: 'POST',
+      path: '/api/watch/remind',
+      body: {
+        watchId: WATCH_ID,
+        writeToken: WRITE_TOKEN,
+        subscription: { endpoint: ENDPOINT, keys: { p256dh: P256DH, auth: AUTH } },
+        lang: 'zh',
+      },
+    });
+    assert.deepEqual(Object.keys(request.body), ['watchId', 'writeToken', 'subscription', 'lang']);
+    assert.deepEqual(Object.keys(request.body.subscription), ['endpoint', 'keys']);
+    assert.deepEqual(Object.keys(request.body.subscription.keys), ['p256dh', 'auth']);
+    // 서버 허용 목록을 통과하고 같은 값으로 읽힌다
+    assert.deepEqual(normalizeRemind(JSON.parse(JSON.stringify(request.body))), {
+      ok: true,
+      value: { watchId: WATCH_ID, writeToken: WRITE_TOKEN, subscription: { endpoint: ENDPOINT, p256dh: P256DH, auth: AUTH }, lang: 'zh' },
+    });
+    // 채움은 보호자 구독처럼 떼어 싣는다
+    const padded = remindRequest({ watchId: WATCH_ID, writeToken: WRITE_TOKEN, subscription: subscriptionJson({ keys: { p256dh: `${P256DH}=`, auth: `${AUTH}==` } }), lang: 'ko' });
+    assert.deepEqual(padded.body.subscription.keys, { p256dh: P256DH, auth: AUTH });
+    // 공개 진입점이 같은 함수를 다시 내보낸다
+    assert.equal(guardian.remindRequest, remindRequest);
+    assert.equal(guardian.unremindRequest, unremindRequest);
+  });
+
+  test('unremindRequest 는 DELETE /api/watch/remind 이고 본문 키가 watchId, writeToken 둘뿐이다', () => {
+    const request = unremindRequest({ watchId: WATCH_ID, writeToken: WRITE_TOKEN, subscription: subscriptionJson(), subId: SUB_ID });
+    assert.deepEqual(request, { method: 'DELETE', path: '/api/watch/remind', body: { watchId: WATCH_ID, writeToken: WRITE_TOKEN } });
+    assert.deepEqual(Object.keys(request.body), ['watchId', 'writeToken']);
+    assert.deepEqual(normalizeUnremind(request.body), { ok: true, value: { watchId: WATCH_ID, writeToken: WRITE_TOKEN } });
+    throwsWithout(() => unremindRequest({ watchId: WATCH_ID, writeToken: WRITE_TOKEN.slice(1) }), 'writeToken', [WATCH_ID, WRITE_TOKEN.slice(1)]);
+    throwsWithout(() => unremindRequest({ watchId: WATCH_ID }), 'writeToken', [WATCH_ID]);
+    throwsWithout(() => unremindRequest({ watchId: 'x', writeToken: WRITE_TOKEN }), 'watchId', [WRITE_TOKEN]);
+    throwsWithout(() => unremindRequest(null), 'watchId', []);
+  });
+
+  test('remindRequest 는 43자가 아닌 writeToken, http endpoint, 모르는 lang 을 던지고 메시지에 값이 없다', () => {
+    const forbidden = [WATCH_ID, WRITE_TOKEN, ENDPOINT, P256DH, AUTH, 'fixture-guardian'];
+    const cases = [
+      ['writeToken', { writeToken: WRITE_TOKEN.slice(1) }],
+      ['writeToken', { writeToken: `${WRITE_TOKEN}a` }],
+      ['writeToken', { writeToken: `${WRITE_TOKEN.slice(1)}+` }],
+      ['writeToken', { writeToken: undefined }],
+      ['subscription.endpoint', { subscription: subscriptionJson({ endpoint: 'http://fcm.googleapis.com/fcm/send/fixture-guardian' }) }],
+      ['subscription.keys.p256dh', { subscription: subscriptionJson({ keys: { p256dh: keyOf(64), auth: AUTH } }) }],
+      ['subscription.keys.auth', { subscription: subscriptionJson({ keys: { p256dh: P256DH, auth: keyOf(17, 0x11) } }) }],
+      ['subscription', { subscription: null }],
+      ['lang', { lang: 'fr' }],
+      ['lang', { lang: undefined }],
+      ['watchId', { watchId: 'short' }],
+    ];
+    for (const [field, override] of cases) {
+      const input = { watchId: WATCH_ID, writeToken: WRITE_TOKEN, subscription: subscriptionJson(), lang: 'en', ...override };
+      throwsWithout(() => remindRequest(input), field, forbidden);
+    }
+    throwsWithout(() => remindRequest(undefined), 'watchId', []);
+
+    // 판정이 서버 허용 목록과 같다(쓰기 토큰, 키, 언어, endpoint 길이)
+    assert.equal(SERVER_WRITE_TOKEN_RE.test(WRITE_TOKEN), true);
+    const accepts = (body) => {
+      try {
+        remindRequest(body);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const tokens = [WRITE_TOKEN, WRITE_TOKEN.slice(1), `${WRITE_TOKEN}a`, `${WRITE_TOKEN.slice(1)}=`];
+    const keyCases = [{ p256dh: P256DH, auth: AUTH }, { p256dh: `${P256DH}===`, auth: AUTH }, { p256dh: keyOf(65, 0x03), auth: AUTH }];
+    const endpoints = [ENDPOINT, `${ENDPOINT}/${'a'.repeat(MAX_ENDPOINT_CHARS - ENDPOINT.length)}`];
+    for (const writeToken of tokens) {
+      for (const keys of keyCases) {
+        for (const endpoint of endpoints) {
+          for (const lang of [...LANGS, 'fr']) {
+            const body = { watchId: WATCH_ID, writeToken, subscription: { endpoint, keys }, lang };
+            assert.equal(accepts(body), normalizeRemind(body).ok, JSON.stringify({ token: writeToken.length, endpoint: endpoint.length, lang }));
+          }
+        }
+      }
+    }
+  });
+});
+
 describe('응답 읽기', () => {
   test('readStatusData 는 날짜 형식이 틀리거나 confirmed 에 HH:MM 이 아닌 값이 있으면 null', () => {
     const good = { ok: true, date: '2026-11-20', confirmed: ['14:30', '18:00'], muted: false, subscriptionActive: true, extra: 'x' };
@@ -288,14 +393,19 @@ describe('응답 읽기', () => {
 });
 
 describe('경로', () => {
-  test('PUSH_PATHS 세 경로는 docs/contracts.md 와 같다', async () => {
-    assert.deepEqual({ ...PUSH_PATHS }, { subscribe: '/api/watch/subscribe', status: '/api/watch/status', mute: '/api/watch/mute' });
+  test('PUSH_PATHS 네 경로는 docs/contracts.md 와 같다', async () => {
+    assert.deepEqual(
+      { ...PUSH_PATHS },
+      { subscribe: '/api/watch/subscribe', status: '/api/watch/status', mute: '/api/watch/mute', remind: '/api/watch/remind' },
+    );
     const contracts = readFileSync(join(ROOT, 'docs/contracts.md'), 'utf8');
     const requests = [
       subscribeRequest({ watchId: WATCH_ID, subscription: subscriptionJson(), lang: 'ko' }),
       unsubscribeRequest({ watchId: WATCH_ID, subId: SUB_ID }),
       statusRequest({ watchId: WATCH_ID }),
       muteRequest({ watchId: WATCH_ID, subId: SUB_ID, on: true }),
+      remindRequest({ watchId: WATCH_ID, writeToken: WRITE_TOKEN, subscription: subscriptionJson(), lang: 'ko' }),
+      unremindRequest({ watchId: WATCH_ID, writeToken: WRITE_TOKEN }),
     ];
     for (const request of requests) {
       // 계약 표의 줄과 라우트 파일이 내보내는 메서드
@@ -303,7 +413,7 @@ describe('경로', () => {
       const route = await import(`../app${request.path}/route.js`);
       assert.equal(typeof route[request.method], 'function', `${request.method} ${request.path}`);
       // 식별 값은 본문으로만 간다
-      assert.ok(!request.path.includes(WATCH_ID) && !request.path.includes(SUB_ID));
+      assert.ok(!request.path.includes(WATCH_ID) && !request.path.includes(SUB_ID) && !request.path.includes(WRITE_TOKEN));
     }
   });
 

@@ -14,7 +14,7 @@ import assert from 'node:assert/strict';
 
 import { createWatchHandlers } from '../lib/server/watch/handlers.js';
 import { watchKeyOf } from '../lib/server/watch/keys.js';
-import { readDay } from '../lib/server/watch/records.js';
+import { SUB_ROLE, readDay, readSub } from '../lib/server/watch/records.js';
 import { CLIENT_INVALID, WATCH_API_TIMEOUT_MS, createWatchApi, sendWatchRequest } from '../lib/trip/watchApi.js';
 import { SESSION_COOKIE, createSessionToken } from '../src/auth/session.js';
 import {
@@ -25,8 +25,10 @@ import {
   readMuteData,
   readStatusData,
   readSubscribeData,
+  remindRequest,
   statusRequest,
   subscribeRequest,
+  unremindRequest,
   unsubscribeRequest,
 } from '../src/guardian/pushRequests.js';
 import {
@@ -78,6 +80,8 @@ function connect({ at, session = true, env = watchRouteEnv(), ctx = testCtx(at ?
     [`DELETE ${PUSH_PATHS.subscribe}`, h.unsubscribe],
     [`POST ${PUSH_PATHS.status}`, h.status],
     [`POST ${PUSH_PATHS.mute}`, h.mute],
+    [`POST ${PUSH_PATHS.remind}`, h.remind],
+    [`DELETE ${PUSH_PATHS.remind}`, h.unremind],
   ]);
   const cookie = session
     ? `${SESSION_COOKIE}=${createSessionToken({ provider: 'demo', subject }, env.SAFEHOUR_SESSION_SECRET, ctx.now())}`
@@ -462,6 +466,83 @@ describe('보호자 경로와 이은 요청', () => {
     expectKind(await send(subscribeRequest({ watchId: ids.watchId, subscription: pushSubscriptionJson(), lang: 'ko' })), WATCH_KIND.NOT_FOUND, 404);
     // 서버가 구독을 지켜보기와 함께 지웠다(해지도 404 라 삭제 대기에서 빠진다)
     expectKind(await send(unsubscribeRequest({ watchId: ids.watchId, subId })), WATCH_KIND.NOT_FOUND, 404);
+  });
+});
+
+describe('환자 마감 알림 경로와 이은 요청', () => {
+  /** PushSubscription.toJSON() 모양의 구독(실제 P-256 키, 허용 목록 안의 테스트 주소) */
+  function pushSubscriptionJson() {
+    const { subscription } = subscriptionFixture();
+    return { endpoint: subscription.endpoint, expirationTime: null, keys: { p256dh: subscription.p256dh, auth: subscription.auth } };
+  }
+
+  /** 환자가 등록한 지켜보기 하나와 세션 없는 연결(보기 전용 기기도 쓰기 토큰으로 보낸다). send 는 진짜 sendWatchRequest 다 */
+  async function registered() {
+    const patient = connect();
+    const ids = newWatchIds();
+    expectKind(await patient.api.register({ ...ids, expiresOn: EXPIRES_ON }), WATCH_KIND.OK, 200);
+    const device = connect({ ctx: patient.ctx, env: patient.env, session: false });
+    const send = (request) => sendWatchRequest(request, { fetchImpl: device.fetchImpl });
+    const watchKey = watchKeyOf(ids.watchId, patient.env.SAFEHOUR_WATCH_OWNER_SECRET);
+    const patientSub = () => readSub(patient.ctx, watchKey, { role: SUB_ROLE.PATIENT });
+    return { patient, device, ids, send, patientSub };
+  }
+
+  test('환자 구독: 진짜 remindRequest 본문이 처리기를 통과해 { ok: true } 다', async () => {
+    const { device, ids, send, patientSub } = await registered();
+    const subscription = pushSubscriptionJson();
+    const result = await send(remindRequest({ ...ids, subscription, lang: 'ja' }));
+    expectKind(result, WATCH_KIND.OK, 200);
+    assert.deepEqual(result.data, { ok: true });
+    const stored = await patientSub();
+    assert.equal(stored.endpoint, subscription.endpoint);
+    assert.equal(stored.p256dh, subscription.keys.p256dh);
+    assert.equal(stored.lang, 'ja');
+
+    // 식별 값·구독은 본문으로만 갔다
+    const [{ path, init }] = device.seen;
+    assert.equal(path, PUSH_PATHS.remind);
+    assert.equal(init.method, 'POST');
+    for (const value of [ids.watchId, ids.writeToken, subscription.endpoint, subscription.keys.p256dh]) assert.ok(!path.includes(value));
+    assert.deepEqual(Object.keys(JSON.parse(init.body)), ['watchId', 'writeToken', 'subscription', 'lang']);
+    // 라우트 파일이 같은 메서드를 내보낸다
+    const route = await import(`../app${PUSH_PATHS.remind}/route.js`);
+    assert.equal(typeof route.POST, 'function');
+    assert.equal(typeof route.DELETE, 'function');
+  });
+
+  test('환자 구독 해지: 진짜 unremindRequest 는 서버 스위치가 꺼진 처리기에서도 OK 다', async () => {
+    const { patient, ids, send, patientSub } = await registered();
+    expectKind(await send(remindRequest({ ...ids, subscription: pushSubscriptionJson(), lang: 'ko' })), WATCH_KIND.OK, 200);
+    const { SAFEHOUR_SERVER_PUSH: _on, ...offEnv } = patient.env;
+    const off = connect({ ctx: patient.ctx, env: offEnv, session: false });
+    const sendOff = (request) => sendWatchRequest(request, { fetchImpl: off.fetchImpl });
+
+    // 구독은 꺼짐이고 해지는 된다
+    expectKind(await sendOff(remindRequest({ ...ids, subscription: pushSubscriptionJson(), lang: 'ko' })), WATCH_KIND.OFF, 503);
+    const result = await sendOff(unremindRequest(ids));
+    expectKind(result, WATCH_KIND.OK, 200);
+    assert.deepEqual(result.data, { ok: true });
+    assert.equal(await patientSub(), null);
+    assert.deepEqual(JSON.parse(off.seen.at(-1).init.body), { watchId: ids.watchId, writeToken: ids.writeToken });
+    // 환자 구독이 없어도 해지는 OK 다(기기 기록을 지워도 되는 결과)
+    expectKind(await sendOff(unremindRequest(ids)), WATCH_KIND.OK, 200);
+  });
+
+  test('틀린 토큰의 remindRequest 는 WATCH_KIND.NOT_FOUND 로 분류된다', async () => {
+    const { patient, ids, send, patientSub } = await registered();
+    const wrong = { watchId: ids.watchId, writeToken: newWatchIds().writeToken };
+    const result = await send(remindRequest({ ...wrong, subscription: pushSubscriptionJson(), lang: 'en' }));
+    expectKind(result, WATCH_KIND.NOT_FOUND, 404);
+    assert.equal(result.errorCode, 'SAFEHOUR_WATCH_NOT_FOUND');
+    expectKind(await send(unremindRequest(wrong)), WATCH_KIND.NOT_FOUND, 404);
+    assert.equal(await patientSub(), null);
+    // 다시 등록(새 토큰) 뒤에는 옛 토큰의 구독이 지워지고 옛 토큰은 NOT_FOUND 다
+    expectKind(await send(remindRequest({ ...ids, subscription: pushSubscriptionJson(), lang: 'en' })), WATCH_KIND.OK, 200);
+    const renewed = { watchId: ids.watchId, writeToken: newWatchIds().writeToken };
+    expectKind(await patient.api.register({ ...renewed, expiresOn: EXPIRES_ON }), WATCH_KIND.OK, 200);
+    assert.equal(await patientSub(), null);
+    expectKind(await send(unremindRequest(ids)), WATCH_KIND.NOT_FOUND, 404);
   });
 });
 

@@ -23,7 +23,7 @@ import { createWatchCtx } from '../lib/server/watch/context.js';
 import { watchConfig } from '../lib/server/watch/config.js';
 import { KvError } from '../lib/server/watch/kv.js';
 import { ownerHashOf, watchKeyOf } from '../lib/server/watch/keys.js';
-import { readSub, readWatch } from '../lib/server/watch/records.js';
+import { SUB_ROLE, readDay, readSub, readWatch } from '../lib/server/watch/records.js';
 import { MAX_BODY_BYTES } from '../lib/server/watch/requests.js';
 import { SESSION_SECRET } from './itinerary-fixtures.js';
 import { IDS, SECRET, streamedBody, subscriptionFixture, testCtx } from './watch-fixtures.js';
@@ -163,6 +163,14 @@ const subscribeBody = (subscription, extra = {}) => ({
   ...extra,
 });
 const dueBody = (date = TODAY, time = '14:30') => ({ k: WATCH_KEY, d: date, t: time });
+const remindBody = (subscription, extra = {}) => ({
+  watchId: IDS.watchId,
+  writeToken: IDS.writeToken,
+  subscription: { endpoint: subscription.endpoint, keys: { p256dh: subscription.p256dh, auth: subscription.auth } },
+  lang: 'ko',
+  ...extra,
+});
+const readPatientSub = (ctx) => readSub(ctx, WATCH_KEY, { role: SUB_ROLE.PATIENT });
 
 // 이 파일이 도는 동안 기록 줄만 모은다. 다른 출력(테스트 실행기 보고)은 그대로 내보낸다
 const captured = [];
@@ -216,7 +224,7 @@ async function seedGuardian(h, ctx) {
   return { subId: body.subId, subscription };
 }
 
-/** 쓰기 경로 여섯 개를 유효한 본문과 세션으로 부른다 */
+/** 쓰기 경로 일곱 개를 유효한 본문과 세션으로 부른다 */
 function writeCalls(ctx) {
   const patient = cookieFor(ctx, 'patient-1');
   const guardian = cookieFor(ctx, 'guardian-1');
@@ -228,6 +236,7 @@ function writeCalls(ctx) {
     ['subscribe', () => call('POST', '/api/watch/subscribe', subscribeBody(subscription), { cookie: guardian })],
     ['status', () => call('POST', '/api/watch/status', { watchId: IDS.watchId }, { cookie: guardian })],
     ['mute', () => call('POST', '/api/watch/mute', { watchId: IDS.watchId, subId: WRONG_SUB_ID, on: true }, { cookie: guardian })],
+    ['remind', () => call('POST', '/api/watch/remind', remindBody(subscription))],
   ];
 }
 
@@ -264,7 +273,7 @@ function breakKv(ctx, error = new KvError('KV_UNAVAILABLE')) {
 }
 
 describe('스위치', () => {
-  test('스위치가 꺼져 있으면 쓰기 경로 여섯 개(등록, 마감, 돌아왔어요, 구독, 상태, 함께 있음)가 모두 503 SAFEHOUR_SERVER_PUSH_OFF 다', async () => {
+  test('스위치가 꺼져 있으면 쓰기 경로 일곱 개(등록, 마감, 돌아왔어요, 구독, 상태, 함께 있음, 마감 알림 구독)가 모두 503 SAFEHOUR_SERVER_PUSH_OFF 다', async () => {
     const { ctx, h } = setup({ env: OFF_ENV });
     for (const [name, make] of writeCalls(ctx)) {
       const body = await expectStatus(await h[name](make()), 503);
@@ -287,10 +296,12 @@ describe('스위치', () => {
     }
   });
 
-  test('스위치가 꺼져 있어도 DELETE /api/watch 와 DELETE /api/watch/subscribe 는 동작한다', async () => {
+  test('스위치가 꺼져 있어도 DELETE /api/watch, DELETE /api/watch/subscribe, DELETE /api/watch/remind 는 동작한다', async () => {
     const { ctx, h } = setup();
     await seedPatient(h, ctx);
     const { subId } = await seedGuardian(h, ctx);
+    await expectStatus(await h.remind(call('POST', '/api/watch/remind', remindBody(subscriptionFixture().subscription))), 200);
+    assert.ok(await readPatientSub(ctx));
 
     const off = handlersFor(ctx, OFF_ENV);
     assert.deepEqual(
@@ -298,6 +309,19 @@ describe('스위치', () => {
       { ok: true },
     );
     assert.equal(await readSub(ctx, WATCH_KEY), null);
+    assert.deepEqual(
+      await expectStatus(
+        await handlersFor(ctx, KILLED_ENV).unremind(call('DELETE', '/api/watch/remind', { watchId: IDS.watchId, writeToken: IDS.writeToken })),
+        200,
+      ),
+      { ok: true },
+    );
+    assert.equal(await readPatientSub(ctx), null);
+    // 환자 구독이 없어도 성공이다
+    assert.deepEqual(
+      await expectStatus(await off.unremind(call('DELETE', '/api/watch/remind', { watchId: IDS.watchId, writeToken: IDS.writeToken })), 200),
+      { ok: true },
+    );
 
     const killed = handlersFor(ctx, KILLED_ENV);
     assert.deepEqual(
@@ -316,6 +340,7 @@ describe('스위치', () => {
     for (const res of [
       await noStore.remove(call('DELETE', '/api/watch', { watchId: IDS.watchId, writeToken: IDS.writeToken })),
       await noStore.unsubscribe(call('DELETE', '/api/watch/subscribe', { watchId: IDS.watchId, subId })),
+      await noStore.unremind(call('DELETE', '/api/watch/remind', { watchId: IDS.watchId, writeToken: IDS.writeToken })),
     ]) {
       assert.equal((await expectStatus(res, 503)).errorCode, 'SAFEHOUR_SERVER_PUSH_OFF');
     }
@@ -516,6 +541,62 @@ describe('환자와 보호자 흐름', () => {
     );
     assert.equal(await readSub(ctx, WATCH_KEY), null);
     assert.equal((await expectStatus(await status({ watchId: IDS.watchId, subId }), 200)).subscriptionActive, false);
+  });
+
+  test('POST /api/watch/remind 는 세션 쿠키 없이 토큰으로 받는다', async () => {
+    const { ctx, h } = setup();
+    await seedPatient(h, ctx);
+    const { subscription } = subscriptionFixture();
+    // 세션 없이, 남의 세션으로, 운영 배포(데모 세션을 받지 않는 곳)에서도 토큰이 맞으면 받는다
+    const prod = handlersFor(ctx, PROD_DEMO_ENV);
+    for (const [handlers, cookie] of [
+      [h, undefined],
+      [h, cookieFor(ctx, 'patient-2')],
+      [prod, undefined],
+    ]) {
+      const body = await expectStatus(await handlers.remind(call('POST', '/api/watch/remind', remindBody(subscription), { cookie })), 200);
+      assert.deepEqual(body, { ok: true });
+    }
+    const stored = await readPatientSub(ctx);
+    assert.equal(stored.endpoint, subscription.endpoint);
+    assert.equal(stored.lang, 'ko');
+    // 보호자 구독 자리는 그대로다
+    assert.equal(await readSub(ctx, WATCH_KEY), null);
+    // 허용 목록 밖 필드는 버리고, 쓰기 토큰이 없으면 400 writeToken 이다
+    await expectStatus(await h.remind(call('POST', '/api/watch/remind', remindBody(subscription, { lat: 37.5, subId: WRONG_SUB_ID }))), 200);
+    const { writeToken: _token, ...noToken } = remindBody(subscription);
+    assert.equal((await expectStatus(await h.remind(call('POST', '/api/watch/remind', noToken)), 400)).field, 'writeToken');
+    // 허용 목록 밖 endpoint 는 field 없는 400 이다
+    const evil = await expectStatus(
+      await h.remind(call('POST', '/api/watch/remind', remindBody({ ...subscription, endpoint: 'https://evil.example/x' }))),
+      400,
+    );
+    assert.deepEqual(Object.keys(evil).sort(), ['errorCode', 'message', 'ok']);
+  });
+
+  test('/api/watch/remind 의 404 응답 본문은 토큰이 틀린 때와 지켜보기가 없을 때 같다', async () => {
+    const { ctx, h } = setup();
+    await seedPatient(h, ctx);
+    const { subscription } = subscriptionFixture();
+    const responses = [
+      await h.back(call('POST', '/api/watch/back', backBody({ writeToken: WRONG_TOKEN }))),
+      await h.remind(call('POST', '/api/watch/remind', remindBody(subscription, { writeToken: WRONG_TOKEN }))),
+      await h.remind(call('POST', '/api/watch/remind', remindBody(subscription, { watchId: UNKNOWN_WATCH_ID }))),
+      await h.unremind(call('DELETE', '/api/watch/remind', { watchId: IDS.watchId, writeToken: WRONG_TOKEN })),
+      await h.unremind(call('DELETE', '/api/watch/remind', { watchId: UNKNOWN_WATCH_ID, writeToken: IDS.writeToken })),
+    ];
+    // 지켜보기를 지운 뒤에도 같다
+    await expectStatus(await h.remove(call('DELETE', '/api/watch', { watchId: IDS.watchId, writeToken: IDS.writeToken })), 200);
+    responses.push(await h.remind(call('POST', '/api/watch/remind', remindBody(subscription))));
+    responses.push(await h.unremind(call('DELETE', '/api/watch/remind', { watchId: IDS.watchId, writeToken: IDS.writeToken })));
+    const texts = [];
+    for (const res of responses) {
+      assert.equal(res.status, 404);
+      assert.equal(res.headers.get('content-type'), responses[0].headers.get('content-type'));
+      texts.push(await res.text());
+    }
+    assert.equal(new Set(texts).size, 1, texts.join('\n'));
+    assert.equal(await readPatientSub(ctx), null);
   });
 
   test('모르는 id, 틀린 토큰, 남의 id 재등록은 바이트까지 같은 404 다', async () => {
@@ -908,6 +989,55 @@ describe('예약 처리와 하루 1회 예약', () => {
     assert.equal(ctx.push.sent.length, 1);
   });
 
+  test('예약 처리 본문 r: "p" 는 기록 경로 watch.due.patient 로 남고 로그 줄에 watchKey·날짜·시각·토큰이 없다', async () => {
+    const { ctx, h } = setup();
+    await seedPatient(h, ctx);
+    await seedGuardian(h, ctx);
+    const { subscription } = subscriptionFixture();
+    await expectStatus(await h.remind(call('POST', '/api/watch/remind', remindBody(subscription))), 200);
+    // 14:30 마감 시각(KST): 환자 줄은 보낼 때이고 보호자 줄(14:40)은 아직 이르다
+    ctx.clock.set('2026-11-20T05:30:00Z');
+    const lines = captureLogs();
+    const patientDue = { ...dueBody(), r: 'p' };
+    assert.deepEqual(await expectStatus(await h.due(call('POST', '/api/watch/due', patientDue, { headers: BEARER })), 200), { ok: true });
+    // 환자 줄로 판정했다: 환자 구독으로 보냈고 n: 가 보냄이 됐으며 보호자 표시(p:)는 그대로다
+    assert.equal(ctx.push.sent.length, 1);
+    assert.equal(ctx.push.sent[0].subscription.endpoint, subscription.endpoint);
+    const day = await readDay(ctx, WATCH_KEY, TODAY);
+    assert.deepEqual(day.patientPushed, ['14:30']);
+    assert.deepEqual(day.pushed, []);
+    assert.deepEqual(day.claimed, []);
+    // 같은 때 r 없는 본문은 보호자 줄이라 일찍 온 예약(503)이다
+    await expectStatus(await h.due(call('POST', '/api/watch/due', dueBody(), { headers: BEARER })), 503);
+    assert.equal(ctx.push.sent.length, 1);
+    // 모르는 r 은 400 이고 판정하지 않는다
+    for (const r of ['g', 'patient', 1, null]) {
+      const bad = await expectStatus(await h.due(call('POST', '/api/watch/due', { ...dueBody(), r }, { headers: BEARER })), 400);
+      assert.equal(bad.field, 'r');
+    }
+    const logs = logsOf(lines());
+    assert.deepEqual(
+      logs.map((l) => [l.route, l.outcome]),
+      [
+        ['watch.due.patient', 'SENT'],
+        ['watch.due', 'SKIP_EARLY'],
+        ['watch.due', 'REJECTED'],
+        ['watch.due', 'REJECTED'],
+        ['watch.due', 'REJECTED'],
+        ['watch.due', 'REJECTED'],
+      ],
+    );
+    const all = lines().join('');
+    for (const value of [WATCH_KEY, IDS.watchId, IDS.writeToken, subscription.endpoint, '2026-', '14:30', '"r"', '"p"']) {
+      assert.equal(all.includes(value), false, value);
+    }
+    // 저장소가 실패해도 환자 줄의 기록 경로로 남는다
+    const failing = captureLogs();
+    breakKv(ctx);
+    await expectStatus(await h.due(call('POST', '/api/watch/due', patientDue, { headers: BEARER })), 503);
+    assert.deepEqual(logsOf(failing()).map((l) => [l.route, l.outcome]), [['watch.due.patient', 'FAILED']]);
+  });
+
   test('예약 처리: 인증을 저장소 설정과 본문 형식보다 먼저 본다', async () => {
     // 저장소 설정이 없으면 인증한 호출은 할 일이 없어 200, 인증 없는 호출은 401
     const noStoreEnv = without(ENV, 'SAFEHOUR_STORE_MODE');
@@ -1236,14 +1366,14 @@ describe('기록과 계약', () => {
     const report = JSON.parse(result.output[3]);
 
     // 성공, 오류, 꺼짐, 운영의 데모 세션, 저장소 장애 두 가지(KvError, 주소·토큰이 섞인 예외)를 모두 지났다
-    const failing = [200, ...Array(11).fill(503)];
+    const failing = [200, ...Array(13).fill(503)];
     assert.deepEqual(report.statuses, [
       // 성공 경로(18:00 예약은 아직 일러 503)
-      200, 200, 200, 200, 200, 200, 200, 200, 503, 200, 200,
-      // 오류 경로(404, 401, 400 셋, 401, 400, 차단 503·SKIP_OFF 200, 운영 데모 401 셋)
-      404, 401, 400, 400, 400, 401, 400, 503, 200, 401, 401, 401,
+      200, 200, 200, 200, 200, 200, 200, 200, 200, 503, 200, 200,
+      // 오류 경로(404 둘, 401, 400 셋, 401, 400, 차단 503·SKIP_OFF 200, 운영 데모 401 셋)
+      404, 404, 401, 400, 400, 400, 401, 400, 503, 200, 401, 401, 401,
       // 삭제
-      200, 200, 200, 200,
+      200, 200, 200, 200, 200,
       // 저장소 장애
       ...failing,
       ...failing,
@@ -1398,6 +1528,17 @@ describe('조립', () => {
       // 예약 업체를 부르는 다섯 경로만 실행 시간을 늘린다
       assert.equal(mod.maxDuration, LONG_RUNNING.has(path) ? 60 : undefined, path);
     }
+  });
+
+  test('라우트 파일: /api/watch/remind 는 POST·DELETE 를 내보내고 실행 시간을 늘린다', async () => {
+    const mod = await import('../app/api/watch/remind/route.js');
+    assert.equal(typeof mod.POST, 'function');
+    assert.equal(typeof mod.DELETE, 'function');
+    for (const other of ['GET', 'PUT', 'PATCH']) assert.equal(mod[other], undefined, other);
+    assert.equal(mod.runtime, 'nodejs');
+    assert.equal(mod.dynamic, 'force-dynamic');
+    // 구독 뒤 어제·오늘 환자 예약을 건다(예약 업체 발행)
+    assert.equal(mod.maxDuration, 60);
   });
 
   test('vercel.json 의 예약은 하루 한 번이다', () => {

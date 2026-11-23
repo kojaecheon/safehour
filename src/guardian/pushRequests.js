@@ -1,5 +1,7 @@
 // 보호자 서버 알림 요청 모양: 구독, 해지, 상태 조회, 오늘 함께 있음, 응답 읽기
 // (docs/superpowers/plans/2026-11-15-server-push-guardian-ui.md Task 1 · docs/contracts.md '서버 알림')
+// 환자 기기 마감 알림 구독·해지(remindRequest, unremindRequest)도 여기 둔다. 구독 모양이 보호자 구독과 같기 때문이다
+// (docs/superpowers/plans/2026-11-18-server-push-patient-device.md Task 3).
 //
 // 환자 쪽 요청 모양(./watchRequests.js)과 같은 규칙을 따르는 순수 모듈이다. 보내기는 ./watchSend.js 의 sendWatchRequest 다.
 // 클라이언트는 lib/server 를 불러올 수 없어 서버 허용 목록(lib/server/watch/requests.js normalizeSubscribe 등)과 같은 형식 규칙을
@@ -9,7 +11,7 @@
 // - 본문은 허용 목록 필드만 새로 만들어 담는다. 받은 객체를 펼치지 않는다. PushSubscription.toJSON() 의 expirationTime 과
 //   그 밖의 필드는 싣지 않는다
 // - 형식이 틀리면 TypeError 다. 메시지는 함수 이름과 필드 이름만 담고 값(식별 값, endpoint, 키)을 담지 않는다
-// - 식별 값(watchId, subId)과 구독은 본문으로만 보낸다. 경로·쿼리에 싣지 않는다
+// - 식별 값(watchId, subId, writeToken)과 구독은 본문으로만 보낸다. 경로·쿼리에 싣지 않는다
 // - endpoint 는 https: 이고 1~2048자다. 푸시 서비스 호스트 허용 목록은 서버가 본다(밖이면 field 없는 400)
 // - p256dh 는 65바이트 비압축 점(첫 바이트 0x04), auth 는 16바이트다. 서버처럼 끝의 '=' 채움을 받아들이고, 본문에는 채움 없는
 //   base64url 로 다시 적어 싣는다
@@ -20,12 +22,13 @@
 import { LANGS } from '../i18n/index.js';
 import { isClockTime, isDateString } from '../stay/time.js';
 import { fromBase64Url, toBase64Url } from './crypto.js';
-import { WATCH_ID_RE, WATCH_UPLOAD_MAX_PER_DAY } from './watchRequests.js';
+import { WATCH_ID_RE, WATCH_UPLOAD_MAX_PER_DAY, WRITE_TOKEN_RE } from './watchRequests.js';
 
 export const PUSH_PATHS = Object.freeze({
   subscribe: '/api/watch/subscribe',
   status: '/api/watch/status',
   mute: '/api/watch/mute',
+  remind: '/api/watch/remind',
 });
 
 /** 구독 id: 16바이트 base64url (서버 lib/server/watch/keys.js SUB_ID_RE 와 같다) */
@@ -44,6 +47,7 @@ const UNCOMPRESSED_POINT = 0x04;
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const isWatchId = (value) => typeof value === 'string' && WATCH_ID_RE.test(value);
 const isSubId = (value) => typeof value === 'string' && SUB_ID_RE.test(value);
+const isWriteToken = (value) => typeof value === 'string' && WRITE_TOKEN_RE.test(value);
 
 /** 고정 문장의 형식 오류. 함수 이름과 필드 이름만 담고 값은 담지 않는다(./watchRequests.js 와 같은 문장) */
 function invalid(fn, field) {
@@ -80,13 +84,11 @@ function isHttpsEndpoint(value) {
 }
 
 /**
- * POST /api/watch/subscribe: { watchId, subscription: { endpoint, keys: { p256dh, auth } }, lang }
- * @param {{ watchId: string, subscription: { endpoint: string, keys: { p256dh: string, auth: string } }, lang: string }} input
- *   subscription 은 PushSubscription.toJSON() 모양이다
+ * 구독(PushSubscription.toJSON() 모양)과 lang 을 확인해 본문에 실을 모양으로 새로 만든다.
+ * 보호자 구독과 환자 마감 알림 구독이 함께 쓴다(서버 normalizeSubscribe·normalizeRemind 가 readSubscription 을 함께 쓰는 것과 같다)
+ * @returns {{ subscription: { endpoint: string, keys: { p256dh: string, auth: string } }, lang: string }}
  */
-export function subscribeRequest(input) {
-  const fn = 'subscribeRequest';
-  if (!isWatchId(input?.watchId)) throw invalid(fn, 'watchId');
+function subscriptionPart(fn, input) {
   const subscription = input.subscription;
   if (!isPlainObject(subscription)) throw invalid(fn, 'subscription');
   if (!isHttpsEndpoint(subscription.endpoint)) throw invalid(fn, 'subscription.endpoint');
@@ -97,11 +99,40 @@ export function subscribeRequest(input) {
   const auth = canonicalKey(keys.auth, AUTH_BYTES);
   if (!auth) throw invalid(fn, 'subscription.keys.auth');
   if (!LANGS.includes(input.lang)) throw invalid(fn, 'lang');
-  return {
-    method: 'POST',
-    path: PUSH_PATHS.subscribe,
-    body: { watchId: input.watchId, subscription: { endpoint: subscription.endpoint, keys: { p256dh, auth } }, lang: input.lang },
-  };
+  return { subscription: { endpoint: subscription.endpoint, keys: { p256dh, auth } }, lang: input.lang };
+}
+
+/**
+ * POST /api/watch/subscribe: { watchId, subscription: { endpoint, keys: { p256dh, auth } }, lang }
+ * @param {{ watchId: string, subscription: { endpoint: string, keys: { p256dh: string, auth: string } }, lang: string }} input
+ *   subscription 은 PushSubscription.toJSON() 모양이다
+ */
+export function subscribeRequest(input) {
+  const fn = 'subscribeRequest';
+  if (!isWatchId(input?.watchId)) throw invalid(fn, 'watchId');
+  const { subscription, lang } = subscriptionPart(fn, input);
+  return { method: 'POST', path: PUSH_PATHS.subscribe, body: { watchId: input.watchId, subscription, lang } };
+}
+
+/**
+ * POST /api/watch/remind: { watchId, writeToken, subscription: { endpoint, keys: { p256dh, auth } }, lang }
+ * 환자 기기의 마감 알림 구독이다. 세션 없이 쓰기 토큰으로 보낸다. 응답은 { ok: true } 뿐이다(subId 없음)
+ * @param {{ watchId: string, writeToken: string, subscription: { endpoint: string, keys: { p256dh: string, auth: string } }, lang: string }} input
+ */
+export function remindRequest(input) {
+  const fn = 'remindRequest';
+  if (!isWatchId(input?.watchId)) throw invalid(fn, 'watchId');
+  if (!isWriteToken(input.writeToken)) throw invalid(fn, 'writeToken');
+  const { subscription, lang } = subscriptionPart(fn, input);
+  return { method: 'POST', path: PUSH_PATHS.remind, body: { watchId: input.watchId, writeToken: input.writeToken, subscription, lang } };
+}
+
+/** DELETE /api/watch/remind: { watchId, writeToken }. 서버 스위치와 무관하게 동작한다 */
+export function unremindRequest(input) {
+  const fn = 'unremindRequest';
+  if (!isWatchId(input?.watchId)) throw invalid(fn, 'watchId');
+  if (!isWriteToken(input.writeToken)) throw invalid(fn, 'writeToken');
+  return { method: 'DELETE', path: PUSH_PATHS.remind, body: { watchId: input.watchId, writeToken: input.writeToken } };
 }
 
 /** DELETE /api/watch/subscribe: { watchId, subId } */

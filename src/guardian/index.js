@@ -48,8 +48,10 @@ export {
   readMuteData,
   readStatusData,
   readSubscribeData,
+  remindRequest,
   statusRequest,
   subscribeRequest,
+  unremindRequest,
   unsubscribeRequest,
 } from './pushRequests.js';
 export { unlockSnapshot } from './unlock.js';

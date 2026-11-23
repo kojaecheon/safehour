@@ -223,8 +223,8 @@ A-3 보호자 화면과 서비스 워커). 환자 화면은 `GET /api/push/confi
 - **켜짐**은 세 조건을 모두 만족할 때뿐이다: `SAFEHOUR_SERVER_PUSH`가 정확히 `1`, 차단 스위치 `SAFEHOUR_KILL_SERVER_PUSH`가
   꺼짐, 필요한 환경변수가 모두 형식에 맞음. 판단의 정본은 `lib/server/watch/config.js`의 `watchConfig()` 하나다.
 - 꺼져 있으면 쓰기 경로는 503 `SAFEHOUR_SERVER_PUSH_OFF`다. 저장소 설정이나 소유 비밀(`SAFEHOUR_WATCH_OWNER_SECRET`)이 없을 때도
-  준비가 안 된 것이라 같은 503이다. **삭제 경로 둘(`DELETE /api/watch`, `DELETE /api/watch/subscribe`)은 스위치·차단 스위치와
-  무관하게 동작한다.** 켰다가 끈 뒤에도 지울 수 있어야 하기 때문이다. 삭제 경로는 저장소 설정이나 소유 비밀이 없을 때만
+  준비가 안 된 것이라 같은 503이다. **삭제 경로 셋(`DELETE /api/watch`, `DELETE /api/watch/subscribe`, `DELETE /api/watch/remind`)은
+  스위치·차단 스위치와 무관하게 동작한다.** 켰다가 끈 뒤에도 지울 수 있어야 하기 때문이다. 삭제 경로는 저장소 설정이나 소유 비밀이 없을 때만
   503 `SAFEHOUR_SERVER_PUSH_OFF`다(소유 비밀이 없으면 저장 키를 만들 수 없어 지울 것을 찾지 못한다).
 - 식별 값(`watchId`, `writeToken`, `subId`)은 **요청 본문으로만** 받는다. 경로·쿼리 문자열에 싣지 않는다(URL은 플랫폼 요청
   기록에 남는다). 그래서 상태 조회도 POST다.
@@ -257,6 +257,8 @@ A-3 보호자 화면과 서비스 워커). 환자 화면은 `GET /api/push/confi
 | `POST /api/watch/back` | `writeToken`(세션 불필요) | `{ watchId, writeToken, date, by, undo? }` | `{ ok: true, recorded }` |
 | `POST /api/watch/subscribe` | `watchId`(+ 보호자 세션, 설정에 따라) | `{ watchId, subscription: { endpoint, keys: { p256dh, auth } }, lang }` | `{ ok: true, subId }` |
 | `DELETE /api/watch/subscribe` | `watchId` + `subId` | `{ watchId, subId }` | `{ ok: true }` |
+| `POST /api/watch/remind` | `writeToken`(세션 불필요) | `{ watchId, writeToken, subscription: { endpoint, keys: { p256dh, auth } }, lang }` | `{ ok: true }` |
+| `DELETE /api/watch/remind` | `writeToken`(세션 불필요, 스위치와 무관) | `{ watchId, writeToken }` | `{ ok: true }` |
 | `POST /api/watch/status` | `watchId`(+ 보호자 세션, 설정에 따라) | `{ watchId, subId? }` | `{ ok: true, date, confirmed, muted, subscriptionActive }` |
 | `POST /api/watch/mute` | `watchId` + `subId`(+ 보호자 세션, 설정에 따라) | `{ watchId, subId, on }` | `{ ok: true, muted }` |
 | `POST /api/watch/due` | `Upstash-Signature` 또는 `Authorization: Bearer <CRON_SECRET>` | `{ k, d, t }` | `{ ok: true }`. 다시 불러야 하면 503 |
