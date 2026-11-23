@@ -416,23 +416,30 @@
 
 구현에서 더 정한 것:
 
-- 해지(`DELETE /api/watch/remind`)는 맞는 토큰도 틀린 토큰도 세지 않는다. 5는 '틀린 토큰만 `remindBad`'였다(Task 3 검토). 삭제 경로라
+- 해지(`DELETE /api/watch/remind`)는 맞는 토큰도 틀린 토큰도 세지 않는다. 계획 5는 '틀린 토큰만 `remindBad`'였다(Task 3 검토). 삭제 경로라
   기능이 꺼진 동안에도 인증 없는 요청이 계수기를 쓰는 길을 만들지 않는다. 다른 삭제 경로와 같이 Vercel Firewall로 막는다.
 - 7의 다시 등록은 쓰기 토큰이 바뀔 때만 환자 구독을 지운다(`registerWatch`의 `dropPatientSub`). 같은 토큰의 다시 등록은 환자
   구독을 남긴다. 구독(`subscribePatient`)은 저장한 뒤 지켜보기의 쓰기 토큰 해시를 다시 대조해, 그사이 다시 등록됐으면
   지우고 404다.
-- 19의 출국 7일 뒤 자동 삭제는 계정 데이터를 통째로 지우지 않고 `retireWatchOf`를 거친다(`onAppOpen`, `purgeStayData`). 지우는 쓰기는 모두
-  `dropPatientPushOf` 한곳이고, `retireWatchOf`와 `writeGuardianWatch(null)`은 지켜보기 레코드 없이 남은 기록도 지운다.
+- 19의 출국 7일 뒤 자동 삭제는 계정 데이터를 통째로 지우지 않고 `retireWatchOf`를 거친다(`onAppOpen`, `purgeStayData`). 내 정보 지우기
+  (`deleteAllMyData`, 접두사 아래 키를 통째로 지운다)를 뺀 지우는 쓰기는 모두 `dropPatientPushOf` 한곳이고, `retireWatchOf`와
+  `writeGuardianWatch(null)`은 지켜보기 레코드 없이 남은 기록도 지운다.
+- 기기 기록 쓰기(`writePatientPush`)는 `endpointHash` 자리에 같은 계정 지켜보기의 쓰기 토큰이 오면 `INVALID`로 거절한다. 둘 다
+  base64url 43자라 호출부가 자리를 잘못 넣어도 쓰기 토큰이 기록에 남지 않게 한다. `retireWatchOf`는 서버 삭제 대기를 쓴 뒤
+  `patientPush`를 지운다. 환자 기록 주제를 받은 쪽이 대기를 읽으면 지운 지켜보기가 이미 들어 있다(Task 4 검토).
 - `pushToPatient`는 `{ outcome, statusClass? }`를 돌려준다. `processDue`가 모르는 역할 값을 받으면 `SKIP_CHANGED`다. 환자 구독이 있는지는
   `armPending`이 지켜보기마다 한 번 읽는다(`patientSubExists`).
 - 기기 `RETURN_PASSED`는 `sharedBackTag`가 거짓이면 예약 id 태그로 내고 떠 있는지 묻지 않는다. 계획 Review Focus 4는 '예전처럼'이라
   했지만 예전에는 예약 id 태그가 떠 있는지 물었다(그 태그를 쓰는 알림은 자신뿐이라 결과는 같다). `lib/notify/client.js`가
   `sharedBackTag`를 넘긴다(계획의 파일 목록에 없던 파일).
 - 실행기: 켜기는 쓰기 가능, 지원, 지켜보기 `ON`을 권한 요청 전에 본다(막히면 요청 0건). 서버에 구독이 생겼을 수 있는데(200, 연결 실패,
-  5xx) 기록을 쓰지 않고 끝나면 읽어 둔 토큰으로 해지를 한 번 보내되, 켜진 기록이 있던 다시 `POST`는 해지하지 않는다. 401은 오지 않는
-  경로라 `UNAVAILABLE`로 둔다. 끄기의 해지는 브라우저 구독을 지운 뒤 계정을 다시 보지 않고 보낸다. 새 이름은 `preparePatient`,
-  `PATIENT_KEY`, `PATIENT_ACTION`, `IDLE_PATIENT_STATE`, `usePatientPush`다.
-- 설정 항목: 서버 꺼짐(`OFF`)은 켜기·다시 켜기가 돌려받았을 때만 실패 줄(`settings.patientPushServerOff`)이다. `GONE`은 다시 맞추기와 다시
+  시간 초과, `SAFEHOUR_SERVER_PUSH_OFF`가 아닌 5xx) 기록을 쓰지 않고 끝나면 읽어 둔 토큰으로 해지를 한 번 보내되, 켜진 기록이 있던 다시
+  `POST`는 해지하지 않는다. 401은 오지 않는 경로라 `UNAVAILABLE`로 둔다. 끄기의 해지는 브라우저 구독을 지운 뒤 계정을 다시 보지 않고
+  보낸다. `usePatientPush`는 마운트 때만이 아니라 저장소 주제 `guardianWatch`가 바뀔 때도 `preparePatient`를 다시 부른다(미리 확인만
+  하고 구독·권한 요청은 하지 않는다, Task 6 검토). 새 이름은 `preparePatient`, `PATIENT_KEY`, `PATIENT_ACTION`, `IDLE_PATIENT_STATE`, `usePatientPush`다.
+- 설정 항목: 쉼(`PAUSED`) 줄은 서버가 스위치 꺼짐이라고 답했을 때(`checked`이고 `enabled`가 아님)만 보인다. 계획 11은 `config.enabled`가
+  거짓이면 `PAUSED`라 했지만, 설정을 읽지 못했으면 쉬고 있다고 말하지 않는다(A-2 절의 멈춤 줄과 같은 기준). 서버 꺼짐(`OFF`)은
+  켜기·다시 켜기가 돌려받았을 때만 실패 줄(`settings.patientPushServerOff`)이다. `GONE`은 다시 맞추기와 다시
   켜기가 켜진 기록을 남긴 채 내므로 받는 중에도 보인다. 기기 알림 스위치가 꺼졌으면 켜진 기록을 켜진 것으로 그리지 않는다. 쉼에서 끈
   뒤 항목이 숨으면 끄기 완료 줄을 절의 상태 칸에 두고 포커스를 옮긴다. 절의 확인 시트가 열렸거나 절이 일하는 중이면 항목도
   `inert`다. 다시 켜기 필요 줄도 두 언어로 그린다. 쉼 줄은 이 휴대폰만 말한다. 문구는 계획의 열두 개에 `settings.patientPushServerOff`를

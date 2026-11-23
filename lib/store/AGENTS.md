@@ -68,9 +68,10 @@
   예외가 없다. 해시와 쓰기 토큰은 형식이 같아(base64url 43자) `endpointHash`가 같은 계정 지켜보기의 쓰기 토큰과 같으면 `INVALID`로
   거절한다. `null`이 아닌 기록은 같은 계정의 `guardianWatch`가 `ON`이고 `watchId`가 같을 때만 쓴다(아니면 `NO_GUARDIAN_WATCH`).
   저장된 것과 같으면 쓰지도 알리지도 않는다.
-- **`patientPush`는 지켜보기의 수명을 따르고, 지우는 쓰기는 모두 `dropPatientPushOf` 한곳을 거친다.** 지우는 길은 넷이다:
-  `writePatientPush(null)`, `retireWatchOf`를 거치는 길 넷(끄기, 체류 삭제, 민감정보 동의 철회, 출국 7일 후 자동 삭제. 자동 삭제는
-  `onAppOpen`, `purgeStayData`를 거친다), 내 정보 지우기(`deleteAllMyData`, 접두사 아래 키와 함께 통째로), `writeGuardianWatch`가
+- **`patientPush`는 지켜보기의 수명을 따르고, 내 정보 지우기를 뺀 지우는 쓰기는 모두 `dropPatientPushOf` 한곳을 거친다.** 지우는
+  길은 넷이다: `writePatientPush(null)`, `retireWatchOf`를 거치는 길 넷(끄기, 체류 삭제, 민감정보 동의 철회, 출국 7일 후 자동 삭제.
+  자동 삭제는 `onAppOpen`, `purgeStayData`를 거친다), 내 정보 지우기(`deleteAllMyData`, 접두사 아래 키와 함께 통째로 지우므로
+  `dropPatientPushOf`를 거치지 않는다), `writeGuardianWatch`가
   `null`, 저장된 것과 다른 `watchId`나 쓰기 토큰, `ON`이 아닌 상태를 쓸 때(갈아 끼움). `retireWatchOf`와 `writeGuardianWatch(null)`은
   지켜보기 레코드 없이 남은 `patientPush`도 지운다. `writeGuardianWatch`는 레코드 쓰기가 실패해도 지운다: 이 쓰기는 서버 쪽이 이미
   바뀐 뒤에 온다. 이 길들은 서버 해지를 대기에 넣지 않는다. 지켜보기 삭제(`DELETE /api/watch`)와 쓰기 토큰이 바뀌는 다시 등록이
