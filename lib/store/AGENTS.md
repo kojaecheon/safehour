@@ -68,6 +68,12 @@
   예외가 없다. 해시와 쓰기 토큰은 형식이 같아(base64url 43자) `endpointHash`가 같은 계정 지켜보기의 쓰기 토큰과 같으면 `INVALID`로
   거절한다. `null`이 아닌 기록은 같은 계정의 `guardianWatch`가 `ON`이고 `watchId`가 같을 때만 쓴다(아니면 `NO_GUARDIAN_WATCH`).
   저장된 것과 같으면 쓰지도 알리지도 않는다.
+- **'켜진 환자 기록' 판정은 `isPatientPushOn(record, { watch | ignoreWatch })`(`patientPush.js`, `index.js`가 내보낸다) 하나다.** 끄는
+  중(`pendingOff`가 참)이거나 형식이 틀린 기록은 늘 거짓이다. 자리마다 다른 것은 지켜보기를 보는가 하나라 인자로 고른다. `{ watch }`는
+  지켜보기가 `ON`이고 `watchId`가 기록과 같아야 참이고, 지켜보기를 넘기지 않으면 거짓이다(켜짐 표시, 알림 칸 태그 공유, 켜기 전에 켜진
+  기록이 있었는가). `{ ignoreWatch: true }`는 지켜보기를 보지 않는다(브라우저 구독의 사용자 판단 세 곳). 알림 실행기
+  (`lib/notify/runtime.js`), 구독 실행기(`lib/notify/guardianPush.js`), 저장소(`guardianPushElsewhere`)가 따로 판정하지 않고 이 함수를
+  부른다.
 - **`patientPush`는 지켜보기의 수명을 따르고, 내 정보 지우기를 뺀 지우는 쓰기는 모두 `dropPatientPushOf` 한곳을 거친다.** 지우는
   길은 넷이다: `writePatientPush(null)`, `retireWatchOf`를 거치는 길 넷(끄기, 체류 삭제, 민감정보 동의 철회, 출국 7일 후 자동 삭제.
   자동 삭제는 `onAppOpen`, `purgeStayData`를 거친다), 내 정보 지우기(`deleteAllMyData`, 접두사 아래 키와 함께 통째로 지우므로
@@ -95,8 +101,9 @@
   쓴다). 기록이 객체가 아니면 건드리지 않고, 정리할 것이 없으면 다시 쓰지 않는다(살아 있는 지켜보기의 깨진 구독은 원문 그대로 남다가
   기록을 다시 쓰는 쓰기에서 대기로 간다). 자기 체류의 자동 삭제와 체류 삭제는 보호자 구독을 건드리지 않는다.
   `guardianPushElsewhere()`는 다른 계정 이름공간에 이 기기의 브라우저 구독을 쓰는 기록이 있는지 불리언만 돌려준다: 보호자 구독(기록
-  원문의 식별 값으로 센다), 또는 켜진(`pendingOff`가 거짓인) `patientPush`(형식이 맞는 것만 센다). 브라우저 구독은 기기에 하나라
-  그것을 다시 쓸지, 끌 때 지울지 정하는 데 쓴다. 이름은 그대로 두고 뜻만 넓혔다(결정 21 계획의 '다르게 정한 것' 15).
+  원문의 식별 값으로 센다), 또는 켜진(`pendingOff`가 거짓인) `patientPush`(형식이 맞는 것만, `isPatientPushOn`의 `ignoreWatch`로
+  센다). 브라우저 구독은 기기에 하나라 그것을 다시 쓸지, 끌 때 지울지 정하는 데 쓴다. 이름은 그대로 두고 뜻만 넓혔다(결정 21 계획의
+  '다르게 정한 것' 15).
 - 이 폴더는 `lib/trip/`을 불러오지 않는다. 삭제 요청은 `src/guardian/watchRequests.js`(모양)와 `src/guardian/watchSend.js`(보내기와 결과
   판정)를 쓴다. 실행기와 같은 함수다. 구독 해지 요청은 `src/guardian/pushRequests.js`(`unsubscribeRequest`)를 쓴다.
 
@@ -125,7 +132,8 @@
   도는지 확인한다(`test/store-guardian-push.test.js`).
 - 환자 마감 알림 기록이 다섯 필드만 담는지, `endpointHash` 자리의 쓰기 토큰이 `INVALID`인지, 지켜보기를 지우는 길 다섯과 갈아 끼움이
   기록을 지우는지(지켜보기 레코드 없이 남은 기록, 레코드 쓰기 실패 포함) 확인한다(`test/store-patient-push.test.js`).
-  `guardianPushElsewhere`가 다른 계정의 켜진 기록만 세는지는 `test/store-guardian-push.test.js`가 본다.
+  `guardianPushElsewhere`가 다른 계정의 켜진 기록만 세는지는 `test/store-guardian-push.test.js`가 본다. `isPatientPushOn`의 두 판정과
+  세 실행기가 같은 함수를 쓰는지는 `test/store-patient-push.test.js`의 `'켜진 환자 기록' 판정 isPatientPushOn` 묶음이 본다.
 - 출국일 + 7일이 지난 뒤 앱을 열면 그 계정 데이터가 모두 지워지는지 확인한다.
 - 보기 전용 상태에서 쓰기가 막히는지 확인한다.
 - 다른 탭의 계정 전환은 저장소 인스턴스 둘이 저장소를 나눠 쓰는 시험으로 본다(`test/store-account-switch.test.js`).

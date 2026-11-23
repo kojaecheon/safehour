@@ -291,7 +291,7 @@
   - 외출 중 재계획 날의 늦은 알림 고치기(`docs/tracking/findings.md` 18번): 여유가 음수지만 마감이 남은 외출의 실제 마감이 올라가지
     않아 보호자 알림이 예전의 늦은 시각에 갈 수 있다(놓치지는 않는다)
   - 새 서버 푸시 문구 3종, 환자 화면 서버 알림 문구, 보호자 화면(A-3) 문구와 서버 푸시 대체 문구, 환자 마감 알림 문구
-    (`notifications.serverPatientReminder`)와 설정 항목 문구의 일본어·중국어 검수
+    (`notifications.serverPatientReminder`)와 설정 항목 문구(전체 검토로 더한 `settings.patientPushOffLocal` 포함)의 일본어·중국어 검수
   - 켜짐 문구(설정 항목, 보호자 항목 둘 다) 말투 검토: 설정 항목 `settings.patientPushOn`('이 휴대폰에서 앱이 닫혀 있어도 복귀 마감
     시각에 알림을 받아요.')과 보호자 항목 `guardian.pushOn`('이 휴대폰에서 앱이 닫혀 있어도 알림을 받아요.')이 도착을 단정한다는 보안
     검토 지적(Low 2)이 있다. 두 항목 모두 도착 비보장 줄(`settings.patientPushNoGuarantee`, `guardian.pushNoGuarantee`)이 늘 함께 보여

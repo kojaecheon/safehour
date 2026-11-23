@@ -59,9 +59,11 @@ ADR-0012(`docs/decisions/0012-server-minimal-storage-guardian-push.md`)의 서�
 - **환자 마감 알림 경로(`POST`·`DELETE /api/watch/remind`)는 세션을 보지 않고 쓰기 토큰으로만 연다**(`subscribePatient`,
   `unsubscribePatient`). 구독은 지켜보기 하나에 하나이고 다시 구독하면 덮어쓴다(이전 기기 알림은 보내지 않는다. 쓰기 토큰은 한
   기기에만 있다). `subId`는 서버 안에서만 쓰고 응답에 싣지 않는다. 구독을 쓴 같은 배치에서 지켜보기를 다시 읽어, 없어졌거나
-  `writeHash`가 바뀌었으면 방금 쓴 환자 구독을 지우고 `NOT_FOUND`다(삭제·다시 등록과 겹친 경우). 그 뒤 어제·오늘의 환자 마감을
-  다시 건다. 해지는 토큰이 맞으면 환자 구독이 없어도 성공이고, 보호자 구독과 건 예약은 그대로 둔다(예약 처리가 구독 없음으로 보고
-  `r:`를 지운다).
+  `writeHash`가 바뀌었으면 방금 쓴 환자 구독을 지우고 `NOT_FOUND`다(삭제·다시 등록과 겹친 경우). 지울 때는 저장된 구독의 `subId`가
+  방금 쓴 것과 같을 때만 지운다(`records.js`의 `deleteSubIfId`, 역할을 받는다). 그 사이 새 쓰기 토큰을 가진 기기가 구독했으면 그 구독은
+  남긴다. 읽기와 지우기가 exec 두 번이라 남는 틈은 `docs/engineering-notes.md` '환자 구독 지우기는 subId를 확인하지만 읽기와 지우기
+  사이 틈이 남는다'에 있다. 그 뒤 어제·오늘의 환자 마감을 다시 건다. 해지는 토큰이 맞으면 환자 구독이 없어도 성공이고, 보호자
+  구독과 건 예약은 그대로 둔다(예약 처리가 구독 없음으로 보고 `r:`를 지운다).
 - **환자 마감 알림 해지는 횟수를 세지 않는다(틀린 토큰도).** 다른 삭제 경로처럼 스위치가 꺼져 있거나 차단 스위치가 켜져도 열려 있어,
   세면 그동안 인증 없이 저장소에 쓰는 길이 생긴다.
 - **다시 등록은 쓰기 토큰이 바뀔 때만 환자 구독을 지운다**(`registerWatch`의 `writeWatch(..., { dropPatientSub })`, 같은 배치).
@@ -142,7 +144,8 @@ ADR-0012(`docs/decisions/0012-server-minimal-storage-guardian-push.md`)의 서�
 - 스위치가 꺼졌을 때의 예약 처리는 보낼 시각이 된 마감으로 시험한다. 이른 시각으로 부르면 `SKIP_EARLY`로도 보내지 않으므로
   스위치를 지워도 시험이 통과한다.
 - 데모 세션은 운영 설정(`VERCEL_ENV=production`)과 미리보기 설정 둘 다로 시험한다.
-- 환자 줄은 `test/watch-patient.test.js`(구독·해지·다시 등록·삭제), `test/watch-patient-push.test.js`(예약 한도 공유, 환자 줄 판정,
-  보호자 표시를 건드리지 않음)가 고정한다.
+- 환자 줄은 `test/watch-patient.test.js`(구독·해지·다시 등록·삭제, 다시 등록과 겹친 구독 지우기가 새 기기의 구독을 남기는지),
+  `test/watch-patient-push.test.js`(예약 한도 공유, 환자 줄 판정, 보호자 표시를 건드리지 않음)가 고정한다. `deleteSubIfId`가 그 역할의
+  저장된 `subId`가 같을 때만 지우는지는 `test/watch-records.test.js`가 본다.
 - 적대적 endpoint(호스트 뒤에 붙인 도메인, 경로에 넣은 호스트, `@` 뒤 호스트, IP, 다른 포트, `http:`)와 16KB를 넘는 본문,
   `__proto__` 키를 넣어 본다.

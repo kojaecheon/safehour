@@ -420,7 +420,8 @@
   기능이 꺼진 동안에도 인증 없는 요청이 계수기를 쓰는 길을 만들지 않는다. 다른 삭제 경로와 같이 Vercel Firewall로 막는다.
 - 7의 다시 등록은 쓰기 토큰이 바뀔 때만 환자 구독을 지운다(`registerWatch`의 `dropPatientSub`). 같은 토큰의 다시 등록은 환자
   구독을 남긴다. 구독(`subscribePatient`)은 저장한 뒤 지켜보기의 쓰기 토큰 해시를 다시 대조해, 그사이 다시 등록됐으면
-  지우고 404다.
+  지우고 404다. 지울 때는 저장된 구독의 `subId`가 방금 쓴 것과 같을 때만 지운다(`deleteSubIfId`, 전체 검토 반영). 그 사이 새 토큰으로
+  구독한 다른 기기의 구독은 남는다. 읽기와 지우기가 저장소 요청 두 번이라 그 사이에 낀 구독은 지워질 수 있다.
 - 19의 출국 7일 뒤 자동 삭제는 계정 데이터를 통째로 지우지 않고 `retireWatchOf`를 거친다(`onAppOpen`, `purgeStayData`). 내 정보 지우기
   (`deleteAllMyData`, 접두사 아래 키를 통째로 지운다)를 뺀 지우는 쓰기는 모두 `dropPatientPushOf` 한곳이고, `retireWatchOf`와
   `writeGuardianWatch(null)`은 지켜보기 레코드 없이 남은 기록도 지운다.
@@ -437,13 +438,27 @@
   `POST`는 해지하지 않는다. 401은 오지 않는 경로라 `UNAVAILABLE`로 둔다. 끄기의 해지는 브라우저 구독을 지운 뒤 계정을 다시 보지 않고
   보낸다. `usePatientPush`는 마운트 때만이 아니라 저장소 주제 `guardianWatch`가 바뀔 때도 `preparePatient`를 다시 부른다(미리 확인만
   하고 구독·권한 요청은 하지 않는다, Task 6 검토). 새 이름은 `preparePatient`, `PATIENT_KEY`, `PATIENT_ACTION`, `IDLE_PATIENT_STATE`, `usePatientPush`다.
+- 14의 마지막 사용자 판단, 20의 태그 공유, 켜짐 표시, 켜기 전에 켜진 기록이 있었는가는 같은 판정 `isPatientPushOn(record, options)`
+  (`lib/store/patientPush.js`) 하나를 부른다(전체 검토 반영). 14의 세 곳은 `{ ignoreWatch: true }`로 지켜보기를 보지 않고, 나머지는
+  `{ watch }`로 지켜보기가 `ON`이고 `watchId`가 같아야 한다.
+- 17의 해지 결과를 나눴다(전체 검토 반영). 200·404면 `OFF_DONE`이고, 400은 서버가 지운 것이 아니라 기록만 지우고 새 결과
+  `PUSH_RESULT.OFF_LOCAL`(이 휴대폰에서만 끔)이다. 다시 보내도 같아 끄는 중으로 남기지 않는다. 다시 맞추기의 해지 다시 보내기도
+  같고, 바탕 길도 이 결과를 남긴다. 권한을 잃어 끈 것은 해지 결과와 상관없이 `PERMISSION_LOST`가 앞선다. 화면은
+  `settings.patientPushOffLocal`(safety 블록, 두 언어, 일본어·중국어 검수 전)을 `role="alert"`로 보이고, 항목이 숨으면 끄기 완료처럼 절의
+  상태 칸에 둔다. 보호자 결과 표와 보호자 화면은 이 값을 쓰지 않는다.
+- 18의 `renewNeeded`를 둘로 나눴다(전체 검토 반영). 환자 상태(`getPatientState().renewNeeded`)는 환자 계획만 보고, 보호자 상태는
+  보호자 계획과 환자 계획의 논리합이다(브라우저 구독이 하나라서). 보호자 기록이 묵었다고 맞는 환자 기록에 다시 켜기를 보이지 않는다.
+- 켜기의 되돌림 해지마저 끝나지 않으면(200·404·400이 아님) 끄는 중 기록을 남긴다(전체 검토 반영). 계정이 그대로이고 쓰기 가능하며
+  지켜보기의 `watchId`와 쓰기 토큰이 같고 그사이 켜진 기록이 생기지 않았을 때만, 이번 시도의 주소 해시와 설정 키로
+  `pendingOff: true` 기록을 쓴다. 다시 맞추기가 해지를 다시 보낸다. 남기지 않으면 서버 환자 구독이 기기 기록 없이 지켜보기 만료까지
+  알림을 보낸다. 켜기 결과는 바꾸지 않는다.
 - 설정 항목: 쉼(`PAUSED`) 줄은 서버가 스위치 꺼짐이라고 답했을 때(`checked`이고 `enabled`가 아님)만 보인다. 계획 11은 `config.enabled`가
   거짓이면 `PAUSED`라 했지만, 설정을 읽지 못했으면 쉬고 있다고 말하지 않는다(A-2 절의 멈춤 줄과 같은 기준). 서버 꺼짐(`OFF`)은
   켜기·다시 켜기가 돌려받았을 때만 실패 줄(`settings.patientPushServerOff`)이다. `GONE`은 다시 맞추기와 다시
   켜기가 켜진 기록을 남긴 채 내므로 받는 중에도 보인다. 기기 알림 스위치가 꺼졌으면 켜진 기록을 켜진 것으로 그리지 않는다. 쉼에서 끈
   뒤 항목이 숨으면 끄기 완료 줄을 절의 상태 칸에 두고 포커스를 옮긴다. 절의 확인 시트가 열렸거나 절이 일하는 중이면 항목도
   `inert`다. 다시 켜기 필요 줄도 두 언어로 그린다. 쉼 줄은 이 휴대폰만 말한다. 문구는 계획의 열두 개에 `settings.patientPushServerOff`를
-  더한 13개, 두 언어 줄은 일곱에 `settings.patientPushRenewNeeded`를 더한 8개다.
+  더한 13개, 두 언어 줄은 일곱에 `settings.patientPushRenewNeeded`와 `settings.patientPushOffLocal`(전체 검토 반영)을 더한 9개다.
 - 화면 시험의 Push API 대역은 계획 Task 8의 `installPushStub`가 아니라 A-3에서 이미 옮겨 둔 `stubPushApi`(`e2e/helpers.js`)다. 서버
   알림 대역 `stubServerPush`에 `remind` 경로를 더했다.
 
@@ -459,6 +474,9 @@
   다시 설정해야 한다. `renotify` 없는 같은 태그 알림을 아이폰이 소리 없이 갈아 끼우는지는 A-4 실기기에서 본다.
 - 구독 주소가 바뀌어도 앱을 열기 전에는 다시 `POST`하지 않는다(`pushsubscriptionchange` 처리기 없음).
 - 환자 마감 알림은 마감 30초 전부터 올 수 있다(`serverPushEarlyToleranceSec`). 문구가 "마감 {time}이에요"라 뜻은 맞는다.
+- 켜기 응답을 잃고 되돌림 해지도 닿지 않으면 켜기 실패 줄과 끄는 중 줄이 함께 보인다. 켜지 않았는데 껐다는 문구라 어색하지만 상태는
+  맞다(전체 검토 반영).
+- 다시 등록과 겹친 환자 구독 지우기는 `subId`를 확인하지만, 읽기와 지우기 사이에 낀 새 구독은 지워질 수 있다(전체 검토 반영).
 
 ---
 

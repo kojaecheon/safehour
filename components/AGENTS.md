@@ -87,18 +87,22 @@
     스위치가 꺼졌다고 답했으면 쉼 줄(`settings.patientPushPaused`)과 끄기만 있다. 서버가 답하지 못했으면 쉬고 있다고 말하지 않는다.
     지켜보기가 `ON`이 아니면 끄는 중일 때만 보이고, 끄는 중 줄(`settings.patientPushOffPending`)은 결과와 무관하게 상태 줄 끝에 붙는다.
   - 상태 순서는 켜진 기록이 있으면 쉼, 다시 켜기(`RENEW_NEEDED`), 받는 중이고, 없으면 켜는 중, 지원 판별(차단, 아이폰 둘, 지원 안 됨),
-    준비 확인 실패, 켤 수 있음이다. 기기 알림 스위치가 꺼졌으면 켜진 기록이 남아 있어도 켜진 것으로 그리지 않는다(A-3 `mainOn`과 같다).
+    준비 확인 실패, 켤 수 있음이다. 다시 켜기는 실행기의 환자 상태(`renewNeeded`)를 따르고, 그 값은 환자 계획만 본다(보호자 기록이 묵어도
+    맞는 환자 기록은 다시 켜기가 아니다). 기기 알림 스위치가 꺼졌으면 켜진 기록이 남아 있어도 켜진 것으로 그리지 않는다(A-3 `mainOn`과
+    같다).
     아이폰 Safari 탭의 설치 안내는 A-3 단계 1~3에 넷째 단계(`settings.patientPushIosStep4`, 홈 화면 앱은 저장 공간이 따로라 체류와 서버
     알림을 다시 설정한 뒤 켠다)를 더한 네 단계다(`PATIENT_IOS_STEP_KEYS`).
   - 스위치·잠금·포커스·결과 줄은 A-3 항목의 규칙과 부품을 그대로 쓴다(`switchControlProps`, `actionForResult`, `aria-disabled`, 버튼
     `loading`, 두 칸이 늘 있는 `role="status"`·`role="alert"` 결과 줄). 결과 줄은 `PATIENT_PUSH_RESULT_LINE`이 고르고 지금 상태와 맞을
     때만 보인다. 서버 꺼짐(`OFF`)은 켜기·다시 켜기가 돌려받았을 때만 실패 줄(`settings.patientPushServerOff`)이다. `GONE`은 다시 맞추기와
-    다시 켜기가 켜진 기록을 남긴 채 내므로 받는 중에도 보인다. 보기 전용이면 스위치를 막고 다시 켜기를 숨기며, 안내 줄은 절이 이미
-    보이므로 보기 전용 결과 줄도 그리지 않는다.
-  - 화면이 시작한 끄기가 끄기 완료로 끝나 항목이 숨으면(쉼에서 끔 등) 항목에는 결과 줄을 그릴 자리가 없다. 모델이 `hiddenResultKey`
-    (`settings.patientPushOffDone`)를 주고, 항목은 끄기마다 한 번 `onHidden(key, lostFocus)`로 절에 넘긴다. 절은 그 줄을 상태 칸
-    (`settings-status`, `role="status"`)에 두고 포커스가 몸통으로 떨어졌으면 그 칸으로 옮긴다. 절의 확인 시트가 열려 있거나 절이 일하는
-    중이면 절이 `inert`를 넘겨 항목도 막는다.
+    다시 켜기가 켜진 기록을 남긴 채 내므로 받는 중에도 보인다. 이 휴대폰에서만 끔(`OFF_LOCAL`, 해지가 400이라 기록만 지웠다)은
+    `settings.patientPushOffLocal`(두 언어)을 끄기 완료와 같은 자리(스위치가 꺼졌고 끄는 중이 아닐 때)에 `role="alert"`로 보인다. 서버에서
+    지웠다고 말하지 않는다. 다시 맞추기가 남긴 것도 같다. 보호자 항목은 이 값을 받지 않고, 받아도 결과 줄이 없다. 보기 전용이면 스위치를
+    막고 다시 켜기를 숨기며, 안내 줄은 절이 이미 보이므로 보기 전용 결과 줄도 그리지 않는다.
+  - 화면이 시작한 끄기가 끄기 완료나 이 휴대폰에서만 끔으로 끝나 항목이 숨으면(쉼에서 끔 등) 항목에는 결과 줄을 그릴 자리가 없다.
+    모델이 `hiddenResultKey`(`settings.patientPushOffDone` 또는 `settings.patientPushOffLocal`)를 주고, 항목은 끄기마다 한 번
+    `onHidden(key, lostFocus)`로 절에 넘긴다. 절은 그 줄을 두 언어로 상태 칸(`settings-status`, `role="status"`)에 두고 포커스가 몸통으로
+    떨어졌으면 그 칸으로 옮긴다. 절의 확인 시트가 열려 있거나 절이 일하는 중이면 절이 `inert`를 넘겨 항목도 막는다.
   - 보관 줄(`settings.patientPushStored`), 법률 검토 전 줄(`conditions.consentLegalReview`), 도착 비보장 줄
     (`settings.patientPushNoGuarantee`, `role="note"` 안내 상자)은 보이는 동안 늘 있다. `PATIENT_PAIR_KEYS`의 줄은 두 언어로 그린다
     (`PairText`). A-3 문구 중 아이폰 단계 1~3, `guardian.pushIosTitle`, `guardian.pushIosOld`, `guardian.pushWorking`,
