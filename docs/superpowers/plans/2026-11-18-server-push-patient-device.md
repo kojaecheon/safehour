@@ -595,7 +595,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 **Interfaces:**
 - Consumes: `test`, `expect`, `expectGuardClean`, `guardContext`(`e2e/fixtures.js`), `loginDemo`, `startTrip`, `readRecord`, `setClock`, `kstDate`, `expectNoAxeViolations`, `expectNoHorizontalScroll`, `expectTouchTargets`(`e2e/helpers.js`), `translate`
 - Produces:
-  - `installPushStub(page, options)`(`e2e/helpers.js`): `e2e/guardian-push.spec.js`가 지금 파일 안에 둔 Push API 대신 초기화 스크립트(`PushManager.prototype`과 `Notification`만 바꾼다)를 그대로 옮긴 것. 동작은 바꾸지 않고 `guardian-push.spec.js`도 이것을 쓴다.
+  - `stubPushApi(page, options)`(`e2e/helpers.js`): Push API 대신 초기화 스크립트(`PushManager.prototype`과 `Notification`만 바꾼다). 이미 A-3에서 옮겨져 있었다(`237d23c`). 새로 만들지 않고 `guardian-push.spec.js`와 같은 것을 쓴다.
 
 - [ ] **Step 1: 시험을 쓴다**
 
@@ -663,7 +663,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 | 정한 값 17, 18(끄기, 다시 맞추기) | Task 6, Task 8 |
 
 - Review Focus 다섯 줄의 고정 테스트는 모두 Task 2~6과 Task 8의 시험 이름에 있다.
-- 이름 맞춤: `SUB_ROLE`, `patientSubExists`, `DAY_FIELD.patientArmed`, `DAY_FIELD.patientPushed`, `patientFireAtMs`, `pushToPatient`, `PUSH_KIND.PATIENT_REMINDER`, `normalizeRemind`, `normalizeUnremind`, `subscribePatient`, `unsubscribePatient`, `WATCH_ROUTE.REMIND`, `WATCH_ROUTE.UNREMIND`, `WATCH_ROUTE.DUE_PATIENT`, `remindRequest`, `unremindRequest`, `PUSH_PATHS.remind`, `normalizePatientPush`, `readPatientPush`, `writePatientPush`, `backNotificationTag`, `sharedBackTag`, `planPatientReconcile`, `turnOnPatient`, `turnOffPatient`, `getPatientState`, `usePatientPush`, `patientPushViewModel`, `installPushStub`는 작업 사이에 같은 이름과 인자로 쓴다.
+- 이름 맞춤: `SUB_ROLE`, `patientSubExists`, `DAY_FIELD.patientArmed`, `DAY_FIELD.patientPushed`, `patientFireAtMs`, `pushToPatient`, `PUSH_KIND.PATIENT_REMINDER`, `normalizeRemind`, `normalizeUnremind`, `subscribePatient`, `unsubscribePatient`, `WATCH_ROUTE.REMIND`, `WATCH_ROUTE.UNREMIND`, `WATCH_ROUTE.DUE_PATIENT`, `remindRequest`, `unremindRequest`, `PUSH_PATHS.remind`, `normalizePatientPush`, `readPatientPush`, `writePatientPush`, `backNotificationTag`, `sharedBackTag`, `planPatientReconcile`, `turnOnPatient`, `turnOffPatient`, `getPatientState`, `usePatientPush`, `patientPushViewModel`, `stubPushApi`는 작업 사이에 같은 이름과 인자로 쓴다.
 
 ## 실행 순서
 

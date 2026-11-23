@@ -79,6 +79,30 @@
     오프라인이면 로그인을 권하지 않고 연결 안내만 둔다. 세션 확인 전(오프라인 말고)에는 항목을 그리지 않는다(`shouldShowReadOnly`).
   - 동의 문장과 법률 검토 줄(`consentLines`)은 늘 보이고, 도착 비보장·위치 줄과 끄기 대기 줄은 두 언어 병기다. 아이폰 다섯 단계는 순서
     목록 하나로 묶는다(`pushLineSegments`).
+- 설정 '서버 알림' 절의 '앱이 닫혀 있어도 마감 알림 받기' 항목(결정 21)도 같은 나눔이다. 실행기 훅(`usePatientPush`)을 부르고 기기
+  설정(`prefs.notifications`)을 읽는 곳은 `settings/PatientPushItem.js` 하나이고, 무엇을 그릴지는 `settings/patientPushView.js`
+  (`patientPushViewModel`, 순수, 테스트가 묶는다)가 정한다. 절(`settings/ServerPushSection.js`)은 절의 상태 줄 아래에 이 항목을 둔다.
+  보호자 링크 동의 화면에는 두지 않는다.
+  - 보이는 조건: 서버 알림 스위치가 켜져 있고 지켜보기가 `ON`일 때, 또는 이 계정에 켜진 환자 기록이 있을 때. 켜진 기록이 있는데 서버가
+    스위치가 꺼졌다고 답했으면 쉼 줄(`settings.patientPushPaused`)과 끄기만 있다. 서버가 답하지 못했으면 쉬고 있다고 말하지 않는다.
+    지켜보기가 `ON`이 아니면 끄는 중일 때만 보이고, 끄는 중 줄(`settings.patientPushOffPending`)은 결과와 무관하게 상태 줄 끝에 붙는다.
+  - 상태 순서는 켜진 기록이 있으면 쉼, 다시 켜기(`RENEW_NEEDED`), 받는 중이고, 없으면 켜는 중, 지원 판별(차단, 아이폰 둘, 지원 안 됨),
+    준비 확인 실패, 켤 수 있음이다. 기기 알림 스위치가 꺼졌으면 켜진 기록이 남아 있어도 켜진 것으로 그리지 않는다(A-3 `mainOn`과 같다).
+    아이폰 Safari 탭의 설치 안내는 A-3 단계 1~3에 넷째 단계(`settings.patientPushIosStep4`, 홈 화면 앱은 저장 공간이 따로라 체류와 서버
+    알림을 다시 설정한 뒤 켠다)를 더한 네 단계다(`PATIENT_IOS_STEP_KEYS`).
+  - 스위치·잠금·포커스·결과 줄은 A-3 항목의 규칙과 부품을 그대로 쓴다(`switchControlProps`, `actionForResult`, `aria-disabled`, 버튼
+    `loading`, 두 칸이 늘 있는 `role="status"`·`role="alert"` 결과 줄). 결과 줄은 `PATIENT_PUSH_RESULT_LINE`이 고르고 지금 상태와 맞을
+    때만 보인다. 서버 꺼짐(`OFF`)은 켜기·다시 켜기가 돌려받았을 때만 실패 줄(`settings.patientPushServerOff`)이다. `GONE`은 다시 맞추기와
+    다시 켜기가 켜진 기록을 남긴 채 내므로 받는 중에도 보인다. 보기 전용이면 스위치를 막고 다시 켜기를 숨기며, 안내 줄은 절이 이미
+    보이므로 보기 전용 결과 줄도 그리지 않는다.
+  - 화면이 시작한 끄기가 끄기 완료로 끝나 항목이 숨으면(쉼에서 끔 등) 항목에는 결과 줄을 그릴 자리가 없다. 모델이 `hiddenResultKey`
+    (`settings.patientPushOffDone`)를 주고, 항목은 끄기마다 한 번 `onHidden(key, lostFocus)`로 절에 넘긴다. 절은 그 줄을 상태 칸
+    (`settings-status`, `role="status"`)에 두고 포커스가 몸통으로 떨어졌으면 그 칸으로 옮긴다. 절의 확인 시트가 열려 있거나 절이 일하는
+    중이면 절이 `inert`를 넘겨 항목도 막는다.
+  - 보관 줄(`settings.patientPushStored`), 법률 검토 전 줄(`conditions.consentLegalReview`), 도착 비보장 줄
+    (`settings.patientPushNoGuarantee`, `role="note"` 안내 상자)은 보이는 동안 늘 있다. `PATIENT_PAIR_KEYS`의 줄은 두 언어로 그린다
+    (`PairText`). A-3 문구 중 아이폰 단계 1~3, `guardian.pushIosTitle`, `guardian.pushIosOld`, `guardian.pushWorking`,
+    `guardian.pushOffFailed`(화면이 시작한 끄기가 켜진 기록을 남긴 채 실패했을 때)는 그대로 다시 쓴다.
 - 받은 일정의 줄마다 꼬리표와 줄 안 안내는 `guardian/returnStatus.js`의 `returnRowView` 한 곳이 고른다. 복귀 확인 꼬리표(한국어 "'돌아왔어요' 누름")는 환자가
   돌아왔어요를 눌렀다는 표시(판정 아님)다. 상태 조회 날짜가 줄 날짜와 같고 확인 목록에 그 마감이 있을 때만 붙고(`confirmedFor`),
   `state-together` 토큰과 체크 아이콘, 글자로 그린다. 꼬리표는 늘 '앱은 위치를 몰라 실제로 돌아왔는지는 알 수 없다'는 안내

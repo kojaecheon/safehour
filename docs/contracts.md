@@ -771,6 +771,77 @@ A-3 보호자 화면과 서비스 워커). 환자 화면은 `GET /api/push/confi
   `/today`).
   `pushsubscriptionchange` 처리기와 서비스 워커 IndexedDB는 두지 않는다(주소가 바뀌면 앱을 열 때 다시 맞추기가 고친다).
 
+### 환자 마감 알림 클라이언트가 지키는 것
+
+환자 기기가 `POST`·`DELETE /api/watch/remind`를 부르는 규칙이다(결정 21, 운영 스위치 꺼짐). 실행기는 위 A-3과 같은
+`createGuardianPush`이고, 무엇을 할지는 순수 함수 `planPatientReconcile`(`lib/notify/guardianPushPlan.js`)이 정한다. 요청 모양은
+`src/guardian/pushRequests.js`(`remindRequest`, `unremindRequest`, 경로 `PUSH_PATHS.remind`)다. 화면은 훅 `usePatientPush`와 표시 규칙
+`components/settings/patientPushView.js`만 쓴다. 위 'A-3 클라이언트가 지키는 것'의 요청 공통(같은 줄과 Web Lock, 계정 다시 보기, 본문으로만
+싣기, 브라우저 호출 한도), 설정 읽기, 서비스 워커 준비 확인을 그대로 따른다. 아래는 다른 것만 적는다.
+
+**요청 공통**
+
+- 켜기, 끄기, 다시 맞추기, 다시 켜기는 보호자 동작과 같은 줄에 선다. 환자 켜기·끄기가 도는 중에 또 부르면 도는 동작의 약속을
+  돌려준다(켜기가 도는 동안 누른 끄기도 켜기의 결과를 받는다). 그동안 `getPatientState().busy`가 참이다.
+- 서버는 세션을 보지 않지만 실행기는 쓰기 가능할 때만 켜고 끄고 다시 맞춘다(쓰기 토큰을 읽고 기록을 써야 한다). 쓰기 토큰은 보내기
+  직전에 이 계정의 지켜보기 레코드에서 읽고, 실행기 상태·기록·결과에 두지 않는다.
+- 환자 기록이 하나라 결과와 도는 중 표시는 열쇠 `PATIENT_KEY`(`'patient'`) 하나에 둔다. 결과 값은 `PUSH_RESULT`를 그대로 쓴다.
+
+**켜기** (`turnOnPatient`, `POST /api/watch/remind`)
+
+- 요청 전에 막는다: 보기 전용이면 `READ_ONLY`, 알림 권한이 차단이면 `DENIED`, 지원되지 않는 기기(아이폰 Safari 탭, 낮은 iOS 포함)면
+  `UNSUPPORTED`, 이 계정의 지켜보기가 `ON`이 아니면 `UNAVAILABLE`이다. 막히면 권한을 묻지 않고 요청이 0건이다.
+- 첫 기다림 전에 권한 요청을 시작하고 기기 알림 스위치(`prefs.notifications`)도 켠다(A-3 켜기와 같은 `turnOnDeviceNotifications`).
+- 줄에 서면 지켜보기를 다시 보고(꺼졌으면 `UNAVAILABLE`), 설정(못 읽으면 `NETWORK` 또는 `UNAVAILABLE`, 꺼짐이면 `OFF`), 준비 확인
+  (`SW_NOT_READY`), 브라우저 구독 고르기(A-3 켜기와 같은 규칙), `POST`, 기록 순서다.
+- 본문은 `{ watchId, writeToken, subscription: { endpoint, keys: { p256dh, auth } }, lang }`이고 `lang`은 지금 화면 언어다.
+  `subscription`은 보호자 구독과 같은 `subscriptionPart`가 만든다: `expirationTime`을 버리고 두 키를 채움 없는 base64url로 다시 적는다.
+  형식이 틀리면 보내지 않고 `FAILED`다.
+- 200이면 계정 레코드 `patientPush`에 `{ watchId, lang, endpointHash, vapidKey, pendingOff: false }`를 쓰고 `ON`이다. `vapidKey`는 설정의
+  공개키 값이다. `endpoint` 원문과 두 키, 쓰기 토큰은 기록에 두지 않는다.
+- 실패는 404 `GONE`(기록을 쓰지 않는다), 503 `SAFEHOUR_SERVER_PUSH_OFF` `OFF`(설정 기억을 버린다), 429 `RATE_LIMITED`, 400 `FAILED`,
+  연결 실패와 시간 초과 `NETWORK`, 그 밖 `UNAVAILABLE`이다. 세션을 보지 않는 경로라 401은 오지 않고, 오면 `UNAVAILABLE`이다.
+- 켜지 못하면 방금 만든 브라우저 구독은 이 기기의 다른 사용자가 없을 때만 지운다.
+- 되돌림 해지: 서버에 구독이 생겼을 수 있는데(200, 연결 실패, 시간 초과, 5xx) 기록을 쓰지 않고 끝나면(그 실패 자체, 응답 사이 계정이
+  바뀜, 보기 전용이 됨, 지켜보기가 꺼지거나 `watchId`·쓰기 토큰이 바뀜, 기록 쓰기 실패) 읽어 둔 `{ watchId, writeToken }`으로 `DELETE`를
+  한 번 보낸다.
+  잠금 안에서 기다리고 결과는 보지 않으며 서버 삭제 대기는 쓰지 않는다. 보내기 전에 켜진 기록(끄는 중이 아니고 같은 `watchId`)이
+  있었으면 되돌리지 않는다: 그 서버 구독은 이미 있던 기록의 것이다.
+
+**끄기** (`turnOffPatient`, `DELETE /api/watch/remind`)
+
+- 쓰기 가능할 때만 누를 수 있고 서버 알림 스위치와 무관하다. 본문은 `{ watchId, writeToken }`이다.
+- 기록을 먼저 `pendingOff: true`로 쓰고, 이 기기에 다른 사용자(보호자 구독, 다른 계정의 구독이나 켜진 환자 기록)가 없으면 브라우저 구독을
+  지운 뒤 해지를 보낸다. 브라우저 구독을 지우는 기다림 뒤에는 계정을 다시 보지 않고 보낸다(앞 계정 자신의 구독을 지우는 해지다).
+- 200·404·400이면 기록을 지우고 `OFF_DONE`, 그 밖(연결 실패, 503)은 기록을 끄는 중으로 남기고 `OFF_PENDING`이다. 끄는 중 기록은 다음
+  다시 맞추기가 해지를 다시 보낸다. 해지는 횟수를 세지 않는 경로라 429가 없다.
+- 켜진 같은 지켜보기가 없으면(지켜보기가 꺼짐, `watchId`가 다름) 보낼 토큰이 없으므로 기록만 지우고 `OFF_DONE`이다. 서버의 지켜보기
+  삭제(`DELETE /api/watch`)와 다른 쓰기 토큰의 다시 등록이 환자 구독을 이미 지웠다. 기기 저장소도 지켜보기를 지우거나 갈아 끼울 때
+  같은 동기 구간에 환자 기록을 지운다.
+
+**브라우저 구독을 함께 쓴다**
+
+- 브라우저 구독은 기기에 하나이고 보호자 구독과 환자 마감 알림이 함께 쓴다. 마지막 사용자 판단은 켜진 환자 기록(`pendingOff`가
+  거짓)을 사용자로 센다: 브라우저 구독을 지울지(`deviceHasSubs`), 켤 때 있는 구독을 다시 쓸지(`chooseSubscription`, 같은 주소 해시와
+  같은 키), 다른 계정이 쓰는지(`store.guardianPushElsewhere()`). 끄는 중 기록은 세지 않는다.
+- 환자 켜기는 보호자가 쓰는 구독을 그대로 다시 쓰고, 보호자 끄기는 켜진 환자 기록이 있으면 브라우저 구독을 지우지 않는다(반대도 같다).
+
+**다시 맞추기와 다시 켜기** (`reconcile`, `renew`)
+
+- 계기는 A-3과 같고 저장소 주제 `patientPush`, `guardianWatch`가 더해진다.
+- 보호자 지역 단계 뒤에 환자 지역 단계를 돈다(설정과 브라우저 구독을 몰라도 된다). 끄는 중이면 해지를 다시 보낸다(스위치와 무관).
+  기기 알림 스위치가 꺼졌거나 권한이 `granted`가 아니면 끄기와 같은 길로 끈다. 권한을 잃어 끈 것이면 `PERMISSION_LOST`를 남긴다.
+- 보호자 구독이 없어도 켜진 환자 기록(같은 `watchId`의 `ON`인 지켜보기)이 있으면 설정과 브라우저 구독을 읽는다. 설정이 꺼짐이면 다시
+  켜기 표시를 내린다.
+- 브라우저 구독이 없거나, 브라우저 구독의 키가 설정과 다르거나, 기록의 `vapidKey`가 설정과 다르면 다시 켜기 필요(`renewNeeded`)다.
+  보호자 계획과의 논리합이다(브라우저 구독이 하나라서).
+- 키가 같은데 주소 해시나 화면 언어가 기록과 다르면 같은 브라우저 구독으로 다시 `POST`한다(새 구독을 만들지 않는다). 실행기 하나에서
+  계정마다 한 번만 시도한다(시도 열쇠 `` `${계정 키}|patient` ``, 429·503에서 되풀이하지 않는다). 환자 구독에는 `MOVED`가 없어 상태를
+  먼저 묻지 않는다. 결과 줄은 `GONE`만 남긴다. 켜진 기록이 있던 다시 `POST`라 응답 사이 계정이 바뀌어도 되돌림 해지를 보내지 않는다.
+- 다시 켜기(`renew`)는 켜진 환자 기록만 있어도 돈다. 새 브라우저 구독을 만들고 보호자 구독을 다시 `POST`한 뒤 환자 구독도 다시
+  `POST`한다. 다시 받기가 새 주소를 만들어도 켜진 환자 기록이 있으면 다시 맞추기를 건다.
+- 바탕 길(다시 맞추기)이 남기는 환자 결과는 `PERMISSION_LOST`와 `GONE`뿐이다.
+
 ## 더 이상 없는 경로
 
 `POST /api/recommend`, `POST /api/recalculate`, `POST /api/today`는 단일 외출 흐름의 경로였고
