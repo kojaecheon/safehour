@@ -46,7 +46,13 @@
   `watchNotificationTag`·`notificationTagOf`). 서비스 워커로 낼 때 같은 태그 알림이 떠 있으면 내지 않아 같은 마감의 두 알림이 알림
   칸에서 한 줄이 된다(떠 있는지 묻기는 1초 `TAG_CHECK_TIMEOUT_MS`, 답이 없으면 낸다). 예약과 늦은 알림 창은 서버 알림 계획 결정 15대로
   그대로이고, 복귀 확인과도 무관하게 울린다. 태그에 환자가 없으므로 예약을 만든 사본과 다른 `watchId`의 사본에 같은 날짜·시각 마감이
-  있으면 예약 id 태그로 낸다(`mayShareWatchTag`, 실행기가 `sharedWatchTag`로 넘기고 기본값은 거짓). 환자 알림은 늘 예약 id 태그다.
+  있으면 예약 id 태그로 낸다(`mayShareWatchTag`, 실행기가 `sharedWatchTag`로 넘기고 기본값은 거짓).
+- 환자 마감 지남(`RETURN_PASSED`)은 `sharedBackTag`가 참일 때만 서버 환자 마감 알림(결정 21)과 같은 `sh-back-<날짜>-<HH:MM>`
+  (`backNotificationTag`)으로 내고, 같은 태그 알림이 떠 있으면 내지 않는다. 참이 되는 때는 이 계정에 켜진(`pendingOff`가 거짓인)
+  환자 마감 알림 기록이 있고 그 `watchId`가 `ON`인 지켜보기와 같을 때다(`runtime.js`의 `deliverOptions`, 읽다 실패하면 거짓).
+  `client.js`의 `deliver`가 이 값을 `deliverToDevice`에 넘긴다. 거짓이거나 넘기지 않으면 예약 id 태그로 내고, 예전과 달리 떠
+  있는지 묻지 않는다(그 태그를 쓰는 알림은 자기 자신뿐이다). 서버 환자 마감 알림은 `renotify` 없이 오므로 기기 알림이 먼저면
+  푸시가 소리 없이 문구만 바꾸고, 푸시가 먼저면 기기 알림이 건너뛴다. 그 밖의 환자 알림(60·30분 전 등)은 늘 예약 id 태그다.
 - 외출 중 재계획으로 즉시 복귀가 켜져 마감이 지금으로 당겨진 외출만 `RETURN_PASSED` 를 만들지 않는다(`returnNow` 이고 사유에
   `OUTING_OVERDUE`, 그 외출의 `slackMin < 0`). 그 마감은 실제 마감 시각이 아니다. 같은 날의 다른 외출, `PATIENT_RECALLED`·
   `PLAN_REVOKED`·`PLAN_EXPIRED` 로 즉시 복귀가 켜진 날의 외출은 실제 마감이 남아 있으므로 그대로 만든다(`isOverdueClampedDay`).

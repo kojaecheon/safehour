@@ -1,7 +1,9 @@
 # 서버 알림 (`lib/server/watch/`)
 
 ADR-0012(`docs/decisions/0012-server-minimal-storage-guardian-push.md`)의 서버 쪽이다. 환자가 복귀 마감을 확인하지 않으면
-마감 + 10분에 보호자 기기로 웹 푸시를 한 번 보낸다. 스위치(`SAFEHOUR_SERVER_PUSH`)가 꺼져 있는 동안에는 아무것도 저장하지 않는다.
+마감 + 10분에 보호자 기기로 웹 푸시를 한 번 보낸다. 환자 기기가 구독했으면 마감 시각에 환자 기기에도 마감 알림을 한 번 보낸다
+(결정 21, `docs/superpowers/plans/2026-11-18-server-push-patient-device.md`). 스위치(`SAFEHOUR_SERVER_PUSH`)가 꺼져 있는 동안에는
+아무것도 저장하지 않는다.
 
 ## 맡는 것
 
@@ -10,8 +12,8 @@ ADR-0012(`docs/decisions/0012-server-minimal-storage-guardian-push.md`)의 서�
 - 네 레코드 읽기·쓰기(`records.js`)
 - 예약 어댑터와 서명 검증(`scheduler.js`), 예약 걸기(`arm.js`), 예약 처리 판정표(`due.js`)
 - 바깥 호출 시간 한도(`timeout.js`). `AbortSignal.timeout`을 쓰지 않는다(`docs/engineering-notes.md`의 Node 22 항목)
-- 서버 푸시 문구(`text.js`)와 보호자에게 보내기(`notify.js`)
-- 환자 쪽 동작(`patient.js`), 보호자 쪽 동작(`guardian.js`)
+- 서버 푸시 문구(`text.js`)와 보호자·환자 기기에 보내기(`notify.js`)
+- 환자 쪽 동작(`patient.js`, 환자 마감 알림 구독·해지 포함), 보호자 쪽 동작(`guardian.js`)
 - 요청 본문 읽기와 허용 목록(`requests.js`), 기록 한 줄(`log.js`), 라우트 처리기(`handlers.js`)
 
 ## 맡지 않는 것
@@ -26,24 +28,53 @@ ADR-0012(`docs/decisions/0012-server-minimal-storage-guardian-push.md`)의 서�
 
 - **저장하는 것은 ADR-0012의 네 레코드(지켜보기, 알림 주소(구독), 날짜 기록, 횟수 제한 계수기)와 그 레코드를 찾는 색인 둘뿐이다.**
   색인은 소유 집합(계정 표시 해시 → 지켜보기 키, 결정 17)과 날짜 색인(날짜 → 지켜보기 키, 하루 1회 예약용)이다.
+  환자 기기 푸시(결정 21)도 이 네 종류 안에 있다: 알림 주소에 환자 구독 키(`sp:<watchKey>`) 하나, 날짜 기록에 환자 줄 표시 둘
+  (`r:<HH:MM>` 예약 메시지 id, `n:<HH:MM>` 보냄), 횟수 제한에 항목 셋(`remind`·`remindBad`·`patientPush`)을 더했을 뿐이다.
   필드를 더하지 않는다. 더해야 할 것 같으면 멈추고 운영자에게 보고한다.
 - **Redis 명령 배치를 아는 곳은 `records.js`뿐이다.** 서비스 함수는 `records.js`의 함수만 부른다(횟수 제한 계수기는 `limits.js`).
+- **보호자 줄과 환자 줄은 역할 값(`SUB_ROLE`, `keys.js`) 하나로 갈린다.** 역할마다 다른 것은 표 하나씩에만 둔다: `records.js`의
+  `ROLE`(구독 키, 봉인 aad, 걸림·보냄 필드), `arm.js`의 `ARM_ROLE`(걸림 표시, 보냈거나 보내는 중인가, 보낼 시각, 예약 본문, 중복
+  제거 id 문맥), `due.js`의 `DUE_ROLE`(보낼 시각, 보냄 필드, 보내기, 보낸 뒤 할 일), `notify.js`의 `PUSH_BUCKET`(보내기 횟수 항목
+  `push`·`patientPush`). 역할이 없으면 보호자다. 판정표(`processDue`)는 두 줄이 같은 순서로 보고, 환자용 두 번째 판정 경로를
+  만들지 않는다. 환자 봉인 aad는 `${watchKey}:patient`라 보호자 구독 값을 환자 키에 옮겨도 열리지 않는다(반대도 같다).
+- **환자 줄의 규칙**: 보낼 시각은 마감 시각 자체(`patientFireAtMs`)라 마감 30초 전보다 이른 예약은 `SKIP_EARLY`다. 늦은 한도
+  (마감 + 60분), 확인됨, 함께 있음, 마감이 목록에서 빠짐, 구독 없음이면 보호자 줄과 같이 보내지 않는다. 걸림·보냄 표시는
+  `r:`·`n:`이고(`'1'` 보내는 중, `'s'` 보냄), 보호자의 `a:`·`p:`·`k:`를 건드리지 않는다. 환자 줄은 보낸 뒤 `n:`을 `'s'`로 쓰기만
+  한다. 복귀 확인 알림은 보호자 마감 지남 푸시가 나간 경우에만 보호자에게 간다. 예약 본문은 `{ k, d, t, r: 'p' }`, 기록 경로는
+  `watch.due.patient`다. 중복 제거 id와 Topic은 `dedup-patient/v1`·`topic-patient/v1` 문맥으로 만들어 보호자 알림과 갈아 끼우지
+  않는다. 보내기는 `pushToPatient`이고 결과 모양은 `pushToGuardian`과 같은 `{ outcome, statusClass? }`다.
 - **마감 올리기는 지켜보기 하나에 한 번에 하나씩, 늘 가장 최근 상태 전체를 보낸다.** `replaceDays`는 읽기와 쓰기가 exec 두 번이라
   원자적이지 않다. 같은 지켜보기의 업로드 둘이 겹치면 확인 표시를 잃거나 날짜 하나가 통째로 빠질 수 있다. 클라이언트는 앞 업로드의
   응답을 받은 뒤 다음을 보내고, 바뀐 날짜만 보내지 않는다.
 - **`armFailed`가 0보다 크면 클라이언트가 잠시 뒤 같은 전체를 다시 올린다.** 예약 업체 실패로 걸지 못한 마감 수다. 응답 상태는 200 그대로다.
   다시 올려도 이미 건 마감은 다시 걸지 않는다(`a:` 표시). 다시 올리지 못해도 하루 1회 예약(`/api/cron/watch-arm`)이 어제·오늘·내일을 다시 건다.
-- **보냄 표시(`p:<HH:MM>`)는 두 단계다.** 보낼 권리를 얻을 때(`HSETNX`) `'1'`(보내는 중), 푸시 서비스가 받으면 `'s'`(보냄)로 바꾼다.
+- **보냄 표시(`p:<HH:MM>`, 환자 줄은 `n:<HH:MM>`)는 두 단계다.** 보낼 권리를 얻을 때(`HSETNX`) `'1'`(보내는 중), 푸시 서비스가
+  받으면 `'s'`(보냄)로 바꾼다.
   보내지 못한 결과(구독 없음, 한도, 구독 만료, 거절, 다시 시도)는 모두 표시를 지운다. `readDay`의 `pushed`는 `'s'`인 시각만,
   보내는 중인 시각은 `claimed`에 따로 담는다. '돌아왔어요'는 `'s'`일 때만 복귀 확인 알림을 보낸다. 보낸 뒤의 저장소 실패는 던지지 않고
   `SENT`로 끝낸다(알림은 이미 나갔다).
-- **마감 올리기와 '돌아왔어요'는 쓰기 토큰을 먼저 확인하고 센다.** 토큰이 맞으면 `deadlines`·`back`, 틀리거나 모르는 id면
-  `deadlinesBad`·`backBad`를 센다. 실패 한도를 미리 엿보고 막지 않는다(그러면 틀린 토큰으로 환자를 다시 막을 수 있다).
+- **마감 올리기, '돌아왔어요', 환자 마감 알림 구독은 쓰기 토큰을 먼저 확인하고 센다.** 토큰이 맞으면 `deadlines`·`back`·`remind`,
+  틀리거나 모르는 id면 `deadlinesBad`·`backBad`·`remindBad`를 센다. 실패 한도를 미리 엿보고 막지 않는다(그러면 틀린 토큰으로 환자를
+  다시 막을 수 있다).
+- **환자 마감 알림 경로(`POST`·`DELETE /api/watch/remind`)는 세션을 보지 않고 쓰기 토큰으로만 연다**(`subscribePatient`,
+  `unsubscribePatient`). 구독은 지켜보기 하나에 하나이고 다시 구독하면 덮어쓴다(이전 기기 알림은 보내지 않는다. 쓰기 토큰은 한
+  기기에만 있다). `subId`는 서버 안에서만 쓰고 응답에 싣지 않는다. 구독을 쓴 같은 배치에서 지켜보기를 다시 읽어, 없어졌거나
+  `writeHash`가 바뀌었으면 방금 쓴 환자 구독을 지우고 `NOT_FOUND`다(삭제·다시 등록과 겹친 경우). 그 뒤 어제·오늘의 환자 마감을
+  다시 건다. 해지는 토큰이 맞으면 환자 구독이 없어도 성공이고, 보호자 구독과 건 예약은 그대로 둔다(예약 처리가 구독 없음으로 보고
+  `r:`를 지운다).
+- **환자 마감 알림 해지는 횟수를 세지 않는다(틀린 토큰도).** 다른 삭제 경로처럼 스위치가 꺼져 있거나 차단 스위치가 켜져도 열려 있어,
+  세면 그동안 인증 없이 저장소에 쓰는 길이 생긴다.
+- **다시 등록은 쓰기 토큰이 바뀔 때만 환자 구독을 지운다**(`registerWatch`의 `writeWatch(..., { dropPatientSub })`, 같은 배치).
+  같은 토큰의 재시도(응답을 잃은 등록)는 남긴다. 옛 토큰을 가진 기기가 '돌아왔어요'를 누르지 못하는 채 마감 알림을 계속 받지 않게
+  하려는 것이다. 보호자 구독은 늘 남긴다.
 - **예약 발행은 지켜보기당 하루 120건(`arm`)이고, 예약 업체가 받은 것만 센다.** `armDay`가 발행 전에 `peekRate`로 엿보고, 받았을 때만
   걸림 표시를 쓰기 전에 `countRate`로 센다. 한도에 닿으면 남은 마감은 실패로 세고 멈춘다. 실패한 발행은 `armFail`(하루 40건)에 따로
   센다. 넘으면 그 호출에서 그 지켜보기의 남은 마감을 시도하지 않지만, 다음 호출의 성공은 막지 않는다. 실패를 `arm`에 세면 예약 업체
   장애 동안의 다시 올리기가 그날의 한도를 써 버려, 업체가 돌아와도 하루 이틀 알림이 나가지 않는다(최종 검토 I1).
   오늘 함께 있음이 켜진 날은 걸지 않는다(끄면 다시 건다).
+- **보호자 예약과 환자 예약은 `arm`·`armFail` 한도와 `armed`·`failed`(`armFailed`) 집계를 함께 쓴다.** `armDay`는 날짜마다 보호자
+  마감을 모두 건 뒤 환자 구독이 있으면 환자 마감을 건다. 그래서 한도에 닿으면 환자 예약이 먼저 빠진다(보호자 알림이 앞선다).
+  환자 구독이 있는지는 `armPending`이 지켜보기마다 한 번 스스로 읽는다(`patientSubExists`).
 - **예약 표시(`a:`)를 지우는 판정은 지우기와 이유 다시 읽기를 한 배치에서 한다**(`clearArmedAndReadDay`,
   `clearArmedAndReadSubExists`). 이유가 사라졌으면 `retry: true`로 다시 부르게 한다. 구독(`writeSub` 뒤 `armPending`),
   함께 있음 끄기(`m` 지운 뒤 `armPending`), 마감 올리기(`replaceDays` 뒤 `armPending`)는 **먼저 쓰고 나중에 다시 건다.** 이 순서를
@@ -60,10 +91,12 @@ ADR-0012(`docs/decisions/0012-server-minimal-storage-guardian-push.md`)의 서�
   판단은 `handlers.js`의 `sessionOf` 한 곳에서 `cfg.testHooks`로만 한다. 그래서 운영 스위치를 켜기 전에 실제 소셜 로그인(구글·카카오)을
   운영에 설정해야 환자가 등록할 수 있다.
 - **횟수 제한만으로는 저장소 명령 총량을 막지 못한다.** 한도는 계정·지켜보기 단위라 형식에 맞는 id를 바꿔 가며 보내면 새로 센다.
-  삭제 경로 둘에는 한도가 없고 차단 스위치가 켜져도 열려 있다. 운영 스위치를 켜기 전에 Vercel Firewall의 횟수 제한 규칙을
+  삭제 경로 셋에는 한도가 없고 차단 스위치가 켜져도 열려 있다. 운영 스위치를 켜기 전에 Vercel Firewall의 횟수 제한 규칙을
   `/api/watch*`와 `/api/push/*`에 건다(`docs/operations.md` '서버 알림 켜기'). 저장소 할당량이 바닥나면 예약 처리까지 503이 된다.
-- **삭제 경로는 스위치와 무관하다.** `DELETE /api/watch`와 `DELETE /api/watch/subscribe`는 스위치가 꺼져 있거나 차단 스위치가
-  켜져 있어도 동작한다. 저장소 설정이 없을 때만 503 `SAFEHOUR_SERVER_PUSH_OFF`다. 쓰기 경로는 `enabled`가 아니면 503이다.
+- **삭제 경로는 스위치와 무관하다.** `DELETE /api/watch`, `DELETE /api/watch/subscribe`, `DELETE /api/watch/remind`는 스위치가
+  꺼져 있거나 차단 스위치가 켜져 있어도 동작한다. 저장소 설정이 없을 때만 503 `SAFEHOUR_SERVER_PUSH_OFF`다. 쓰기 경로는
+  `enabled`가 아니면 503이다. 지켜보기 삭제(`deleteWatchData`)는 보호자·환자 구독을 함께 지우고 `a:`·`r:` 예약 메시지 id를 모아
+  취소한다. 만료 맞추기(`touchExpiry`, `writeWatch`)도 두 구독 키에 같은 만료를 건다.
 - **스위치 판단의 정본은 `watchConfig`다.** 처리기는 ctx의 `enabled`를 `cfg.enabled`로 덮어쓴 사본을 서비스에 넘긴다.
   메모리 저장소, 시험용 푸시 출처, `http` 되부를 주소, 데모 세션 허용은 `watchConfig`의 `testHooks`(데모 로그인이면서 운영 배포가
   아님)로만 켜진다. 다른 길을 더하지 않는다.
@@ -79,7 +112,8 @@ ADR-0012(`docs/decisions/0012-server-minimal-storage-guardian-push.md`)의 서�
   `raw`는 받은 바이트를 그대로 푼 문자열이다(잘못된 UTF-8은 400, BOM도 떼지 않는다).
 - 서버 코드는 i18n을 직접 가져오지 않는다. 예외는 문구 모듈 `text.js` 하나다(`test/i18n-languages.test.js`의 허용 목록).
   `context.js`는 검수 스위치(`reviewed`)를 넣지 않는다.
-- '안전합니다'라고 쓰지 않는다. 마감 지남 문구는 '확인이 없다'는 사실만 쓴다.
+- '안전합니다'라고 쓰지 않는다. 마감 지남 문구는 '확인이 없다'는 사실만 쓴다. 환자 마감 알림 문구는 마감 시각(`{time}`)과
+  '돌아왔어요'를 누르라는 안내만 쓴다.
 
 ## 구현 방식
 
@@ -92,9 +126,9 @@ ADR-0012(`docs/decisions/0012-server-minimal-storage-guardian-push.md`)의 서�
   `muteOpen`(시간당 10)에 센다(ADR-0012 결정 22). 값이 없거나 참이 아니면 기본 항목이다.
 - VAPID 서명기는 같은 키 묶음이면 인스턴스 안에서 하나를 다시 쓴다(`context.js`). 출처별 JWT 재사용이 요청마다 사라지지 않게 하려는 것이다.
 - 하루 1회 예약은 15:10 UTC(00:10 KST)에 운영 배포에서만 돈다(`vercel.json`). 미리보기에서는 `/api/cron/watch-arm`과
-  `/api/watch/due`를 Bearer로 직접 부른다. 예약 업체를 부르는 다섯 라우트(마감 올리기, 구독, 함께 있음, 예약 처리, 하루 1회 예약)는
-  `maxDuration = 60`이다. 하루 1회 예약은 마감을 하나씩 걸고(동시에 여러 개를 발행하지 않는다), Vercel은 시간 초과한 예약 실행을
-  다시 부르지 않는다. 그래서 `armIndexedDates`는 시작에서 `CRON_BUDGET_MS`(45초)가 지나면 멈추고 `partial: true`를 돌려준다.
+  `/api/watch/due`를 Bearer로 직접 부른다. 예약 업체를 부르는 여섯 라우트(마감 올리기, 구독, 환자 마감 알림 구독, 함께 있음, 예약 처리,
+  하루 1회 예약)는 `maxDuration = 60`이다. 하루 1회 예약은 마감을 하나씩 걸고(동시에 여러 개를 발행하지 않는다), Vercel은 시간
+  초과한 예약 실행을 다시 부르지 않는다. 그래서 `armIndexedDates`는 시작에서 `CRON_BUDGET_MS`(45초)가 지나면 멈추고 `partial: true`를 돌려준다.
   남은 마감은 다음 업로드나 다음 날의 하루 1회 예약이 건다.
 
 ## 테스트
@@ -108,5 +142,7 @@ ADR-0012(`docs/decisions/0012-server-minimal-storage-guardian-push.md`)의 서�
 - 스위치가 꺼졌을 때의 예약 처리는 보낼 시각이 된 마감으로 시험한다. 이른 시각으로 부르면 `SKIP_EARLY`로도 보내지 않으므로
   스위치를 지워도 시험이 통과한다.
 - 데모 세션은 운영 설정(`VERCEL_ENV=production`)과 미리보기 설정 둘 다로 시험한다.
+- 환자 줄은 `test/watch-patient.test.js`(구독·해지·다시 등록·삭제), `test/watch-patient-push.test.js`(예약 한도 공유, 환자 줄 판정,
+  보호자 표시를 건드리지 않음)가 고정한다.
 - 적대적 endpoint(호스트 뒤에 붙인 도메인, 경로에 넣은 호스트, `@` 뒤 호스트, IP, 다른 포트, `http:`)와 16KB를 넘는 본문,
   `__proto__` 키를 넣어 본다.

@@ -643,8 +643,9 @@
 
 - **증상**: 서비스 워커의 `showNotification`이 `TypeError`로 거절되고 푸시가 조용히 끝난다.
 - **원인**: `renotify: true`는 `tag`가 있을 때만 받는다. 서버 본문의 `tag`가 빠지거나 형식이 틀린 채 `renotify`만 실으면 생긴다.
-- **대응**: `public/sw.js`는 `tag`가 `/^sh-watch-(\d{4}-\d{2}-\d{2}-\d{2}:\d{2}|device)$/`에 맞을 때만 `tag`와 `renotify: true`를 함께
-  싣는다. 맞지 않으면 둘 다 빼고 알림은 낸다.
+- **대응**: `public/sw.js`는 `tag`가 `PUSH_TAG_RE`(`/^(sh-watch-(\d{4}-\d{2}-\d{2}-\d{2}:\d{2}|device)|sh-back-\d{4}-\d{2}-\d{2}-\d{2}:\d{2})$/`)에
+  맞을 때만 `tag`를 싣고, 그중 `sh-watch-`로 시작하는 것(`RENOTIFY_TAG_PREFIX`)에만 `renotify: true`를 함께 싣는다. 맞지 않으면 둘 다
+  빼고 알림은 낸다. 환자 마감 알림의 `sh-back-` 태그는 `renotify` 없이 싣는다(아래 '서버 알림 환자 기기 푸시 (결정 21)').
 - **확인**: `test/pwa-sw.test.js` 'push: tag 가 형식 밖이면 tag 와 renotify 를 싣지 않는다'.
 
 ### Safari는 권한 요청을 누름 안에서만 받는다
@@ -666,7 +667,7 @@
 - **대응**: 구독 전에 활성 워커에 `SAFEHOUR_SW_INFO`를 보내 `{ push: true }` 답을 2초(`SW_INFO_TIMEOUT_MS`) 기다린다. 없으면
   `registration.update()` 뒤 컨트롤러 교체를 5초(`SW_UPDATE_TIMEOUT_MS`)까지 기다리고 한 번 더 묻는다. 그래도 없으면 `SW_NOT_READY`이고
   '새로 고침' 버튼을 보인다. 워커의 `push` 처리는 본문이 깨져도 `event.waitUntil(showNotification(...))`을 부른다. `SW_VERSION`은
-  `'2026-11-16.1'`이다.
+  `'2026-11-23.1'`이다.
 - **확인**: `test/notify-guardian-push.test.js` '준비 확인 답이 없으면 update 뒤 다시 묻고 ...', `test/pwa-sw.test.js` 'push: event.waitUntil 이
   showNotification 약속을 받는다(조용한 푸시 0)'.
 
@@ -911,3 +912,64 @@
   흉내 낸다. 다시 연결은 표시를 끈 뒤 `context.setOffline(true)`·`setOffline(false)`로 `online` 사건을 내어 대기의 해지를 보내게 한다.
   A-2의 'Playwright에서 오프라인으로 연 페이지는 다시 연결해도 online 사건이 오지 않는다'와 같은 가짜 서버 표시다.
 - **확인**: `e2e/guardian-push.spec.js` '끄기는 DELETE { watchId, subId } 이고, 오프라인이면 대기에 남았다가 연결되면 보낸다'.
+
+## 서버 알림 환자 기기 푸시 (결정 21)
+
+아래는 환자 기기 마감 알림(결정 21)의 서버·저장소·서비스 워커 쪽을 만들며 알게 된 것과 알고 남긴 틈이다. 코드는
+`lib/server/watch/`(`arm.js`, `due.js`, `notify.js`, `patient.js`, `records.js`), `lib/store/patientPush.js`, `public/sw.js`,
+`lib/notify/device.js`에 있다. 계약은 `docs/contracts.md` `POST /api/watch/remind`·`DELETE /api/watch/remind`, 규칙은
+`docs/business-rules.md` '서버 알림의 환자 마감 알림', 계획은 `docs/superpowers/plans/2026-11-18-server-push-patient-device.md`에 있다.
+
+### 보호자 예약과 환자 예약이 하루 예약 상한을 함께 쓴다
+
+- **증상**: 마감을 많이 올린 지켜보기에서 보호자 마감 지남 푸시는 오는데 환자 기기 마감 알림이 오지 않는 날이 있다.
+- **원인**: 예약 발행 한도(`arm` 지켜보기당 하루 120, `armFail` 하루 40)와 집계(`armed`·`failed`)를 보호자 줄과 환자 줄이 함께 쓴다
+  (운영자 결정 4). `armDay`는 날짜마다 보호자 마감을 모두 건 뒤에 환자 마감을 걸어, 한도에 닿으면 뒤에 오는 환자 예약이 빠진다.
+- **대응**: 받아들였다. 보호자 알림을 앞세우는 순서다. 걸지 못한 환자 예약은 `failed`로 세어 마감 올리기 응답의 `armFailed`에 들고,
+  클라이언트는 보호자 예약 실패와 똑같이 다시 올린다. 환자 구독이 있는지는 `armPending`이 지켜보기마다 한 번 읽는다
+  (`patientSubExists`).
+- **확인**: `test/watch-patient-push.test.js` '보호자와 환자 예약은 같은 arm 횟수를 함께 쓰고 보호자를 먼저 건다', '마감
+  올리기(putDeadlines)의 armFailed 에 환자 예약 실패도 든다'.
+
+### 확인을 되돌려도 환자 마감 알림은 다시 나가지 않을 수 있다
+
+- **증상**: 마감 직후 '돌아왔어요'를 되돌렸는데 환자 기기에 서버 마감 알림이 오지 않는다.
+- **원인**: 되돌리기는 보호자 보낼 시각 - 30초(마감 + 9분 30초)까지 받는다(`markBack`의 `fireAtMs`). 환자 예약은 보낼 시각이 마감
+  자체라 그보다 먼저 돌고, 확인됨을 보면 `SKIP_CONFIRMED`로 끝난다. 걸림 표시(`r:`)는 남으므로 그 마감의 환자 예약은 다시 걸리지
+  않는다.
+- **대응**: 받아들였다(계획 '알고 남기는 틈' 1). 되돌린 뒤에도 기기 마감 지남 알림(앱이 열려 있을 때)과 보호자 서버 푸시는 그대로
+  남는다. 환자 줄만을 위해 되돌리기 마감을 앞당기면 보호자 쪽 규칙이 바뀐다.
+- **확인**: `test/watch-patient-push.test.js` 'processDue 환자: 확인됨, 함께 있음, 마감 + 60분 지남, 환자 구독 없음은 보내지 않는다',
+  `test/watch-patient.test.js` '돌아왔어요: 보낼 시각 - 30초부터는 되돌릴 수 없다(예약 처리가 일찍 온 예약을 받기 시작하는 순간)'.
+
+### 환자 마감 알림은 마감 30초 전부터 올 수 있다
+
+- **증상**: 환자 기기 마감 알림이 마감 시각보다 몇십 초 먼저 뜬다.
+- **원인**: 예약 처리는 보낼 시각 - 30초(`serverPushEarlyToleranceSec`)부터 받는다. 환자 줄의 보낼 시각은 마감 시각 자체
+  (`patientFireAtMs`)라 마감 30초 전부터 보낼 수 있다. 그보다 이르면 `SKIP_EARLY`이고 503으로 예약 업체가 다시 부른다.
+- **대응**: 받아들였다(계획 '알고 남기는 틈' 8). 문구가 "복귀 마감 {time}이에요"라 30초 이른 도착도 뜻이 맞는다. 허용 폭은
+  `src/stay/defaults.js` 값을 그대로 읽고 환자 줄을 위해 바꾸지 않는다.
+- **확인**: `test/watch-patient-push.test.js` 'processDue 환자: 마감 30초 전보다 이르면 SKIP_EARLY 이고 다시 부르게 한다'.
+
+### 환자 마감 알림(`sh-back-`)은 `renotify` 없이 기기 마감 지남 알림과 한 줄이 된다
+
+- **증상**: 같은 마감의 기기 마감 지남 알림이 먼저 떠 있으면 서버 환자 마감 알림이 와도 다시 울리지 않고 문구만 바뀐다.
+- **원인**: 서버 환자 마감 알림과 환자 기기 마감 지남 알림(`RETURN_PASSED`, `sharedBackTag`가 참일 때)은 같은 태그
+  `sh-back-<날짜>-<HH:MM>`이고 거의 함께 온다. 둘 다 울리면 같은 마감에 소리가 두 번 난다. 그래서 서비스 워커는 `sh-watch-`에만
+  `renotify`를 싣고(`RENOTIFY_TAG_PREFIX`), 기기 알림은 같은 태그가 떠 있으면 내지 않는다.
+- **대응**: 알림 칸 한 줄, 울림 한 번으로 정했다. 기기 알림이 먼저면 푸시가 소리 없이 갈아 끼우고, 푸시가 먼저면 기기 알림이
+  건너뛴다. 아이폰 홈 화면 앱이 `renotify` 없는 같은 태그 알림을 소리 없이 갈아 끼우는지는 확인하지 못했다. A-4 실기기 확인
+  항목이다(계획 '알고 남기는 틈' 6의 일부).
+- **확인**: `test/pwa-sw.test.js` 'sh-back 태그는 싣되 renotify 는 싣지 않는다', 'sh-watch 태그는 예전처럼 renotify 를 싣는다',
+  `test/notify-device.test.js` 'RETURN_PASSED 는 sharedBackTag 가 참일 때만 sh-back 태그로 내고, 같은 태그가 떠 있으면 내지 않는다'.
+
+### 환자 마감 알림 해지(`DELETE /api/watch/remind`)는 틀린 토큰도 세지 않는다
+
+- **증상**: 틀린 쓰기 토큰으로 해지를 아무리 보내도 429가 나지 않는다. 구독(`POST`)은 틀린 토큰을 `remindBad`에 센다.
+- **원인**: 해지는 삭제 경로라 스위치가 꺼져 있거나 차단 스위치가 켜져도 열려 있다. 여기서 틀린 토큰을 세면 기능이 꺼진 동안에도
+  인증 없는 요청이 저장소 계수기를 쓰는 길이 생긴다. 다른 삭제 경로(`DELETE /api/watch`, `DELETE /api/watch/subscribe`)도 세지 않는다.
+  계획 정한 값 5는 '틀린 토큰만 `remindBad`에 센다'였는데 Task 3 검토에서 바꿨다.
+- **대응**: 해지는 맞는 토큰이면 구독이 없어도 성공, 틀리면 같은 404이고 아무것도 쓰지 않는다. 저장소 명령 총량은 다른 삭제 경로와
+  같이 운영 스위치 전에 Vercel Firewall 규칙으로 막는다(`docs/operations.md` '서버 알림 켜기').
+- **확인**: `test/watch-patient.test.js` '환자 구독 해지: 토큰이 맞으면 환자 구독이 없어도 ok, 보호자 구독은 남는다',
+  `test/watch-routes.test.js` '스위치가 꺼져 있어도 DELETE /api/watch, DELETE /api/watch/subscribe, DELETE /api/watch/remind 는 동작한다'.
