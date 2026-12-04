@@ -26,6 +26,8 @@
   `docs/contracts.md` '서버 알림', 권한 표는 `docs/security.md`).
   - `POST /api/watch`는 환자 세션이 필요하다. `DELETE /api/watch`의 `{ all: true }`도 세션이 필요하다.
   - `PUT /api/watch/deadlines`, `POST /api/watch/back`, 토큰 형식의 `DELETE /api/watch`는 `writeToken`으로 권한을 본다.
+    환자 마감 알림 구독(`POST /api/watch/remind`, 결정 21)과 해지(`DELETE /api/watch/remind`)도 `writeToken`이고 세션을 보지 않는다.
+    해지는 다른 삭제 경로처럼 스위치와 무관하게 동작하고 횟수를 세지 않는다.
   - 보호자 경로(`POST /api/watch/subscribe`, `POST /api/watch/status`, `POST /api/watch/mute`)는 `watchId`로 보고, `guardianLoginRequired`가
     참이면(기본) 세션도 요구한다. `DELETE /api/watch/subscribe`는 `watchId` + `subId`이고 세션을 요구하지 않는다.
   - `POST /api/watch/due`는 QStash 서명 또는 `Authorization: Bearer <CRON_SECRET>`, `GET /api/cron/watch-arm`은 Bearer로 연다.

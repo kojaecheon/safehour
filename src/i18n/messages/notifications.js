@@ -130,4 +130,15 @@ export const safety = {
     ja: '通知を受け取る端末が変わりました。ご自身で変更していない場合は、お連れの方に知らせてください',
     zh: '接收提醒的设备已更换。如果不是你本人操作，请告知同伴',
   },
+  /**
+   * 서버 푸시(환자 기기): 복귀 마감 시각이 됨 (lib/server/watch/text.js, 환자 기기 푸시 계획 정한 값 10).
+   * 넣는 값은 {time} 하나다. 버튼 이름은 return.back(trip 이름공간)의 네 언어 값과 같다.
+   * 환자·병원·숙소·장소 이름과 안전 여부를 쓰지 않는다. ja·zh 는 검수 전 번역
+   */
+  'notifications.serverPatientReminder': {
+    ko: "복귀 마감 {time}이에요. 돌아왔다면 앱을 열어 '돌아왔어요'를 눌러 주세요",
+    en: "It's your {time} return time. If you're back, open the app and tap “I’m back”",
+    ja: '戻り期限の{time}です。戻っていたらアプリを開いて「戻りました」を押してください',
+    zh: '现在是{time}返回截止时间。如果已返回，请打开应用并点按“我已返回”',
+  },
 };

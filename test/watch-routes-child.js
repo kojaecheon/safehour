@@ -101,6 +101,8 @@ const subscribeBody = (endpoint = subscription.endpoint) => ({
   lang: 'ko',
 });
 const dueBody = (time = '14:30') => ({ k: watchKeyOf(IDS.watchId, SECRET), d: TODAY, t: time });
+const remindBody = (writeToken = IDS.writeToken) => ({ ...subscribeBody(), writeToken });
+const WRONG_TOKEN = 'WRONGtokenFixture_0123456789-abcdefghijklmn';
 
 // ── 성공 경로 ──
 await run(h.pushConfig, call('GET', '/api/push/config'));
@@ -112,6 +114,8 @@ await run(
   }),
 );
 const { subId } = await run(h.subscribe, call('POST', '/api/watch/subscribe', subscribeBody(), { cookie: guardian }));
+// 환자 기기의 마감 알림 구독(세션 없이 쓰기 토큰으로)
+await run(h.remind, call('POST', '/api/watch/remind', remindBody()));
 await run(h.status, call('POST', '/api/watch/status', { watchId: IDS.watchId, subId }, { cookie: guardian }));
 await run(h.mute, call('POST', '/api/watch/mute', { watchId: IDS.watchId, subId, on: true }, { cookie: guardian }));
 await run(h.mute, call('POST', '/api/watch/mute', { watchId: IDS.watchId, subId, on: false }, { cookie: guardian }));
@@ -125,6 +129,7 @@ await run(h.cronArm, call('GET', '/api/cron/watch-arm', undefined, { headers: be
 
 // ── 오류 경로 ──
 await run(h.back, call('POST', '/api/watch/back', backBody({ watchId: UNKNOWN_WATCH_ID })));
+await run(h.remind, call('POST', '/api/watch/remind', remindBody(WRONG_TOKEN)));
 await run(h.register, call('POST', '/api/watch', registerBody()));
 await run(h.register, call('POST', '/api/watch', '{"watchId":', { cookie: patient }));
 await run(h.deadlines, call('PUT', '/api/watch/deadlines', deadlinesBody([{ date: TODAY, deadlines: ['24:00'] }])));
@@ -139,6 +144,7 @@ await run(prod.subscribe, call('POST', '/api/watch/subscribe', subscribeBody(), 
 
 // ── 삭제 ──
 await run(h.unsubscribe, call('DELETE', '/api/watch/subscribe', { watchId: IDS.watchId, subId }));
+await run(h.unremind, call('DELETE', '/api/watch/remind', { watchId: IDS.watchId, writeToken: IDS.writeToken }));
 await run(h.remove, call('DELETE', '/api/watch', { watchId: IDS.watchId, writeToken: IDS.writeToken }));
 await run(h.register, call('POST', '/api/watch', registerBody(SECOND_WATCH_ID), { cookie: patient }));
 await run(h.remove, call('DELETE', '/api/watch', { all: true }, { cookie: patient }));
@@ -164,6 +170,8 @@ for (const error of [new KvError('KV_UNAVAILABLE'), leaky]) {
   await run(h.unsubscribe, call('DELETE', '/api/watch/subscribe', { watchId: IDS.watchId, subId }));
   await run(h.status, call('POST', '/api/watch/status', { watchId: IDS.watchId, subId }, { cookie: guardian }));
   await run(h.mute, call('POST', '/api/watch/mute', { watchId: IDS.watchId, subId, on: true }, { cookie: guardian }));
+  await run(h.remind, call('POST', '/api/watch/remind', remindBody()));
+  await run(h.unremind, call('DELETE', '/api/watch/remind', { watchId: IDS.watchId, writeToken: IDS.writeToken }));
   await run(h.due, call('POST', '/api/watch/due', dueBody(), { headers: bearer }));
   await run(h.cronArm, call('GET', '/api/cron/watch-arm', undefined, { headers: bearer }));
 }
@@ -179,6 +187,7 @@ writeSync(
     forbidden: [
       IDS.watchId,
       IDS.writeToken,
+      WRONG_TOKEN,
       SECOND_WATCH_ID,
       UNKNOWN_WATCH_ID,
       subId,

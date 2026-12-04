@@ -47,7 +47,20 @@ const NEW_KEYS = [
   'notifications.serverCompanionOverdue',
   'notifications.serverCompanionConfirmed',
   'notifications.serverDeviceChanged',
+  'notifications.serverPatientReminder',
 ];
+/**
+ * 보호자 기기로 가는 종류. 환자 기기로 가는 PATIENT_REMINDER 는 url·tag 가 다르다(환자 기기 푸시 계획 정한 값 10).
+ * PUSH_KIND 에서 PATIENT_REMINDER 만 빼, 보호자 종류가 늘어도 시험에서 빠지지 않게 한다
+ */
+const GUARDIAN_KINDS = Object.values(PUSH_KIND).filter((k) => k !== PUSH_KIND.PATIENT_REMINDER);
+/** 환자 마감 알림 본문 금지어(네 언어). 잠금 화면에 그대로 뜬다 */
+const PATIENT_FORBIDDEN = {
+  ko: /환자|병원|숙소|안전/,
+  en: /hospital|clinic|patient|safe/i,
+  ja: /病院|患者|安全/,
+  zh: /医院|患者|安全/,
+};
 const OTHER_WATCH_ID = 'OTHERwatchIdFixture_01';
 
 /**
@@ -155,7 +168,7 @@ test('문구: ja·zh 는 검수 전이면 영어로, 검수 뒤면 그 언어로
   assert.equal(unknown.body, ko.body);
 });
 
-test('문구: 새 키 셋 모두 4개 언어 값이 있고 serverDeviceChanged 에는 자리표시자가 없다', () => {
+test('문구: 새 키 모두 4개 언어 값이 있고 serverDeviceChanged 에는 자리표시자가 없다', () => {
   assert.deepEqual(Object.values(PUSH_TEXT_KEY).sort(), [...NEW_KEYS].sort());
   for (const key of NEW_KEYS) {
     for (const lang of LANGS) {
@@ -175,7 +188,7 @@ test('문구: 새 키 셋 모두 4개 언어 값이 있고 serverDeviceChanged �
 });
 
 test('문구: payload 는 title·body·url·tag 뿐이고 url 은 /g 다', () => {
-  for (const kind of Object.values(PUSH_KIND)) {
+  for (const kind of GUARDIAN_KINDS) {
     const p = JSON.parse(pushPayload(kind, { date: TODAY, time: '14:30', lang: 'en' }, REVIEWS[0]));
     assert.deepEqual(Object.keys(p).sort(), ['body', 'tag', 'title', 'url']);
     assert.equal(p.url, '/g');
@@ -227,6 +240,68 @@ test('문구: 영어 서버 푸시 문구는 숙소 체크인과 겹치는 check
     translate(PUSH_TEXT_KEY[PUSH_KIND.CONFIRMED], 'en', { time: '14:30' }),
     "Your companion confirmed they're back after the 14:30 return time",
   );
+});
+
+test('PATIENT_REMINDER: 네 언어 본문에 넣는 값은 {time} 하나이고 url 은 /today, tag 는 sh-back-<날짜>-<시각>', () => {
+  const key = PUSH_TEXT_KEY[PUSH_KIND.PATIENT_REMINDER];
+  assert.equal(key, 'notifications.serverPatientReminder');
+  for (const lang of LANGS) {
+    const raw = safety[key][lang];
+    assert.deepEqual(
+      [...raw.matchAll(/\{(\w+)\}/g)].map((m) => m[1]),
+      ['time'],
+      lang,
+    );
+    assert.ok(!PATIENT_FORBIDDEN[lang].test(raw), `${lang}: ${raw}`);
+    assert.ok(!/[\u2013\u2014]/.test(raw), lang);
+    for (const reviewed of REVIEWS) {
+      const p = JSON.parse(pushPayload(PUSH_KIND.PATIENT_REMINDER, { date: TODAY, time: '14:30', lang }, reviewed));
+      assert.deepEqual(Object.keys(p).sort(), ['body', 'tag', 'title', 'url']);
+      assert.equal(p.url, '/today');
+      assert.equal(p.tag, 'sh-back-2026-11-20-14:30');
+      assert.ok(p.body.includes('14:30'), p.body);
+      for (const text of [p.title, p.body]) {
+        assert.ok(!/\{\w+\}/.test(text), `자리표시자가 남았다: ${text}`);
+        assert.ok(!text.includes(TODAY), text);
+      }
+    }
+  }
+  // 끼어든 다른 값은 쓰이지 않고, 형식이 틀린 시각·날짜는 문구를 만들지 않는다
+  const tampered = pushPayload(PUSH_KIND.PATIENT_REMINDER, { date: TODAY, time: '14:30', lang: 'ko', place: '가상장소' });
+  assert.ok(!tampered.includes('가상장소'));
+  assert.equal(pushPayload(PUSH_KIND.PATIENT_REMINDER, { date: TODAY, time: '25:00', lang: 'ko' }), null);
+  assert.equal(pushPayload(PUSH_KIND.PATIENT_REMINDER, { date: '20261120', time: '14:30', lang: 'ko' }), null);
+});
+
+test('PATIENT_REMINDER: 버튼 이름은 return.back 의 네 언어와 같다', () => {
+  const key = PUSH_TEXT_KEY[PUSH_KIND.PATIENT_REMINDER];
+  for (const lang of LANGS) {
+    const button = translate('return.back', lang);
+    assert.ok(safety[key][lang].includes(button), `${lang}: ${safety[key][lang]} / ${button}`);
+  }
+  assert.equal(
+    translate(key, 'ko', { time: '18:00' }),
+    "복귀 마감 18:00이에요. 돌아왔다면 앱을 열어 '돌아왔어요'를 눌러 주세요",
+  );
+});
+
+test('PATIENT_REMINDER: 검수 스위치가 꺼지면 ja·zh 는 영어다', () => {
+  const key = PUSH_TEXT_KEY[PUSH_KIND.PATIENT_REMINDER];
+  const input = (lang) => ({ date: TODAY, time: '14:30', lang });
+  for (const lang of ['ja', 'zh']) {
+    const off = JSON.parse(pushPayload(PUSH_KIND.PATIENT_REMINDER, input(lang), { ja: false, zh: false }));
+    assert.equal(off.body, translate(key, 'en', { time: '14:30' }));
+    assert.equal(off.title, translate(NOTIFY_TITLE_KEY, 'en'));
+    const on = JSON.parse(pushPayload(PUSH_KIND.PATIENT_REMINDER, input(lang), { ja: true, zh: true }));
+    assert.equal(on.body, translate(key, lang, { time: '14:30' }));
+    assert.equal(on.title, translate(NOTIFY_TITLE_KEY, lang));
+  }
+  for (const lang of ['ko', 'en']) {
+    for (const reviewed of REVIEWS) {
+      const p = JSON.parse(pushPayload(PUSH_KIND.PATIENT_REMINDER, input(lang), reviewed));
+      assert.equal(p.body, translate(key, lang, { time: '14:30' }));
+    }
+  }
 });
 
 // ---- 보호자 푸시 ----

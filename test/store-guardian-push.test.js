@@ -17,7 +17,8 @@
 //   - 지우기 경로: 끄기, 내 정보 지우기(모든 계정), 사본 수명 정리(앱 열기와 사본 삭제). 구독은 자기 체류가 아니라 사본의 수명을
 //     따른다: 자기 체류의 자동 삭제와 체류 삭제는 보호자 구독을 건드리지 않는다
 //   - 지우기 경로는 구독의 다른 필드가 깨졌어도 watchId·subId 가 맞으면 대기에 넣는다. 저장 공간이 꽉 차도 식별 값을 잃지 않는다
-//   - guardianPushElsewhere 는 다른 계정 이름공간에 구독이 있는지만 불리언으로 돌려준다
+//   - guardianPushElsewhere 는 다른 계정 이름공간에 구독이 있는지만 불리언으로 돌려준다. 다른 계정의 켜진 환자 마감 알림 기록
+//     (patientPush, 끄는 중이 아닌 것)도 센다(docs/superpowers/plans/2026-11-18-server-push-patient-device.md 다르게 정한 것 15)
 //
 // 저장소는 메모리, 시계와 fetch 는 주입한다. 외부 호출은 없다.
 
@@ -937,6 +938,56 @@ describe('지우기 경로', () => {
     assert.equal(store.guardianPushElsewhere(), true);
     store.setOnline(true);
     assert.deepEqual(await store.retryPendingServerDelete(), { remaining: 0 });
+  });
+
+  test('guardianPushElsewhere 는 다른 계정의 켜진 patientPush 도 세고 끄는 중인 것은 세지 않는다', () => {
+    // 환자 마감 알림 기록(docs/superpowers/plans/2026-11-18-server-push-patient-device.md 다르게 정한 것 15): 브라우저 구독은 기기에
+    // 하나라 다른 계정의 환자 기록도 그 구독을 쓴다. 끄는 중(pendingOff)인 기록은 사용자에서 빠진다
+    const patientOf = (n, overrides = {}) => ({
+      watchId: watchIdOf(n),
+      lang: 'ko',
+      endpointHash: ENDPOINT_HASH,
+      vapidKey: VAPID_KEY,
+      pendingOff: false,
+      ...overrides,
+    });
+    const { storage, clock, fake, store } = setup();
+    store.writeGuardianWatch(watchRecord(1));
+    assert.deepEqual(store.writePatientPush(patientOf(1)), { ok: true });
+    assert.equal(store.guardianPushElsewhere(), false, '지금 계정의 환자 기록은 세지 않는다');
+
+    signIn(store, clock, ACCOUNT_B);
+    const answer = store.guardianPushElsewhere();
+    assert.equal(typeof answer, 'boolean', '값은 돌려주지 않는다');
+    assert.equal(answer, true, '보호자 구독이 없어도 켜진 환자 기록을 센다');
+    assert.equal(store.readPatientPush(), null, '다른 계정의 기록은 읽히지 않는다');
+
+    // 끄는 중이면 세지 않는다
+    signIn(store, clock, ACCOUNT_A);
+    assert.deepEqual(store.writePatientPush(patientOf(1, { pendingOff: true })), { ok: true });
+    signIn(store, clock, ACCOUNT_B);
+    assert.equal(store.guardianPushElsewhere(), false);
+    // 형식이 깨진 기록도 세지 않는다(그 계정이 다룰 수 없는 기록이다)
+    putRaw(storage, accountRecordKey(ACCOUNT_A, RECORD.patientPush), { ...patientOf(1), lang: 'fr' });
+    assert.equal(store.guardianPushElsewhere(), false);
+    // 다시 켜면 보기 전용이어도 판단한다(읽기만 한다)
+    putRaw(storage, accountRecordKey(ACCOUNT_A, RECORD.patientPush), patientOf(1));
+    store.setOnline(false);
+    assert.equal(store.guardianPushElsewhere(), true);
+    store.setOnline(true);
+    // 다른 계정이 지켜보기를 끄면 환자 기록도 지워져 더는 세지 않는다
+    signIn(store, clock, ACCOUNT_A);
+    store.retireGuardianWatch();
+    signIn(store, clock, ACCOUNT_B);
+    assert.equal(store.guardianPushElsewhere(), false);
+    // 보호자 구독과 환자 기록 어느 쪽이든 하나면 참이다(보호자 구독만 있는 기존 판단은 그대로)
+    signIn(store, clock, ACCOUNT_A);
+    store.writeGuardianPush(record({ subs: [sub(2)] }));
+    signIn(store, clock, ACCOUNT_B);
+    assert.equal(store.guardianPushElsewhere(), true);
+
+    // 잠긴 인스턴스(서버 렌더링)는 판단하지 않는다
+    assert.equal(makeStore({ storage, clock, fake, locked: true }).guardianPushElsewhere(), false);
   });
 });
 

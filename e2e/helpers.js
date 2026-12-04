@@ -728,6 +728,9 @@ function watchReply({ method, path, body }, opts, state) {
     state.muted = body?.on === true;
     return reply(200, { muted: state.muted });
   }
+  // 환자 마감 알림(계획 2026-11-18). 구독은 스위치가 꺼졌으면 503 꺼짐이고, 해지는 스위치와 무관하다(docs/contracts.md)
+  if (path === '/api/watch/remind' && method === 'POST') return opts.enabled ? reply(opts.remind) : reply('OFF');
+  if (path === '/api/watch/remind' && method === 'DELETE') return reply(opts.unremind, {});
   return null;
 }
 
@@ -742,6 +745,7 @@ function watchReply({ method, path, body }, opts, state) {
  *   subscriptionActive } 또는 실패 상태 값), mute(오늘 함께 있음, 성공이면 받은 on 을 기억해 상태 조회의 muted 로 돌려준다),
  *   vapidPublicKey(설정이 돌려주는 공개 키, 키 교체 시험은 STUB_VAPID_KEY_NEXT 로 바꾼다). 스위치가 꺼졌으면(enabled: false)
  *   구독·상태 조회·함께 있음은 503 꺼짐이다. set({ status: {...} }) 는 앞의 상태 조회 응답에 덧붙인다
+ * - 환자 마감 알림(계획 2026-11-18): remind(POST /api/watch/remind, 스위치가 꺼졌으면 503 꺼짐), unremind(DELETE, 스위치와 무관)
  * - calls 에는 응답한 요청, blocked 에는 끊은 요청을 { method, path, body } 로 쌓는다. body 는 JSON 으로 읽은 값이다.
  *   subIds 에는 대역이 내준 subId 를 차례대로 쌓는다
  * @param {import('@playwright/test').Page} page
@@ -762,6 +766,8 @@ export async function stubServerPush(page, options = {}) {
     subscribe: 200,
     unsubscribe: 200,
     mute: 200,
+    remind: 200,
+    unremind: 200,
     vapidPublicKey: STUB_VAPID_KEY,
     ...options,
     status: isPlainObject(options.status) ? { ...STATUS_DEFAULT, ...options.status } : (options.status ?? { ...STATUS_DEFAULT }),

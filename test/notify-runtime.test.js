@@ -704,11 +704,14 @@ describe('서버 푸시와 겹치는 마감의 기기 알림', () => {
       delivered.map((i) => i.kind),
       [NOTIFY_KIND.RETURN, NOTIFY_KIND.RETURN, NOTIFY_KIND.RETURN_PASSED],
     );
-    assert.deepEqual(patient.options, [{ sharedWatchTag: false }, { sharedWatchTag: false }, { sharedWatchTag: false }]);
+    // 마감 지남은 환자 마감 알림 태그 여부(sharedBackTag)를 넘긴다. 환자 기록이 없어 거짓이다(아래 sh-back 묶음)
+    assert.deepEqual(patient.options, [{ sharedWatchTag: false }, { sharedWatchTag: false }, { sharedBackTag: false }]);
     assert.equal(reads, 0, '환자 알림을 낼 때는 사본을 읽지 않는다');
+    // 세 알림은 한꺼번에 돈다. 예약 id 태그로 낸 마감 지남은 떠 있는지 묻지 않아 먼저 끝날 수 있어 순서는 보지 않는다
+    assert.ok(!patient.asked.includes(delivered[2].id), '예약 id 태그로 낸 마감 지남은 떠 있는지 묻지 않는다');
     assert.deepEqual(
-      patient.shown.map((s) => s.options.tag),
-      delivered.map((i) => i.id),
+      patient.shown.map((s) => s.options.tag).sort(),
+      delivered.map((i) => i.id).sort(),
     );
   });
 
@@ -746,5 +749,172 @@ describe('서버 푸시와 겹치는 마감의 기기 알림', () => {
         [COMPANION, '18:00'],
       ],
     );
+  });
+});
+
+// ── 환자 마감 지남과 서버 환자 마감 알림 (환자 기기 푸시 계획 2026-11-18 정한 값 20, Review Focus 4) ─────────
+
+describe('환자 마감 지남의 알림 칸 태그 (sharedBackTag)', () => {
+  const WATCH = 'W'.repeat(22);
+  const OTHER = 'X'.repeat(22);
+  const TAG_BACK = `sh-back-${DATE}-18:00`;
+  const PASSED = NOTIFY_KIND.RETURN_PASSED;
+  const watchOf = (overrides = {}) => ({
+    watchId: WATCH,
+    writeToken: 'T'.repeat(43),
+    expiresOn: '2026-09-25',
+    lastUploaded: {},
+    uploadPending: false,
+    backQueue: [],
+    confirmed: [],
+    state: 'ON',
+    ...overrides,
+  });
+  const patientOf = (overrides = {}) => ({
+    watchId: WATCH,
+    lang: 'ko',
+    endpointHash: 'h'.repeat(43),
+    vapidKey: `B${'A'.repeat(86)}`,
+    pendingOff: false,
+    ...overrides,
+  });
+
+  /** 이 계정에 켜진 지켜보기와 환자 마감 알림 기록을 쓴다 */
+  function writePatientOn(patient = patientOf()) {
+    assert.equal(store.writeGuardianWatch(watchOf()).ok, true);
+    assert.equal(store.writePatientPush(patient).ok, true);
+  }
+
+  /** 06:00 에 시작해 17:00·17:30·18:00 을 돌리고, 실행기가 deliver 에 넘긴 [종류, 옵션] 을 돌려준다 */
+  function runToDeadline(runStore, afterStart = () => {}) {
+    const passed = [];
+    notifier = createNotifier({
+      store: runStore,
+      now: () => clock,
+      timers,
+      deliver: (item, opts) => {
+        delivered.push(item);
+        passed.push([item.kind, opts]);
+      },
+    });
+    notifier.start();
+    afterStart();
+    for (const time of ['17:00', '17:30', '18:00']) {
+      clock = kst(time);
+      notifier.tick();
+    }
+    notifier.stop();
+    return passed;
+  }
+
+  test('켜진 환자 기록이 있고 지켜보기와 watchId 가 같을 때만 RETURN_PASSED 에 sharedBackTag 참을 넘긴다', async () => {
+    setup();
+    writePatientOn();
+    assert.deepEqual(runToDeadline(store), [
+      [NOTIFY_KIND.RETURN, { sharedWatchTag: false }],
+      [NOTIFY_KIND.RETURN, { sharedWatchTag: false }],
+      [PASSED, { sharedBackTag: true }],
+    ]);
+
+    // 낼 때 읽는다: 실행기를 시작한 뒤에 켠 기록도 18:00 에 본다
+    setup();
+    assert.equal(store.writeGuardianWatch(watchOf()).ok, true);
+    const late = runToDeadline(store, () => assert.equal(store.writePatientPush(patientOf()).ok, true));
+    assert.deepEqual(late.at(-1), [PASSED, { sharedBackTag: true }]);
+
+    // 실제 deliverToDevice 를 물리면: 같은 마감의 서버 환자 마감 알림이 떠 있으면 18:00 기기 알림을 다시 울리지 않는다
+    setup();
+    writePatientOn();
+    const asked = [];
+    const shown = [];
+    const pending = [];
+    const registration = {
+      active: { state: 'activated' },
+      getNotifications: async ({ tag } = {}) => {
+        asked.push(tag);
+        return tag === TAG_BACK ? [{ tag }] : [];
+      },
+      showNotification: async (title, opts) => {
+        shown.push(opts.tag);
+      },
+    };
+    function NoConstructor() {
+      throw new Error('서비스 워커 경로에서는 생성자를 부르지 않는다');
+    }
+    NoConstructor.permission = 'granted';
+    const env = {
+      store: { readPrefs: () => ({ notifications: true }), readLang: () => 'ko' },
+      nav: { language: 'ko', serviceWorker: { getRegistration: async () => registration } },
+      NotificationImpl: NoConstructor,
+      win: null,
+    };
+    notifier = createNotifier({
+      store,
+      now: () => clock,
+      timers,
+      deliver: (item, opts) => {
+        delivered.push(item);
+        const result = deliverToDevice(item, { ...env, ...opts });
+        pending.push(result);
+        return result;
+      },
+    });
+    notifier.start();
+    for (const time of ['17:00', '17:30', '18:00']) {
+      clock = kst(time);
+      notifier.tick();
+    }
+    assert.deepEqual(await Promise.all(pending), [true, true, false]);
+    assert.equal(asked.at(-1), TAG_BACK);
+    assert.deepEqual(shown, delivered.slice(0, 2).map((i) => i.id), '60·30분 전 알림은 예약 id 로 낸다');
+    assert.equal(notifier.getBanner()?.kind, PASSED, '앱 안 배너는 그대로 보인다');
+    notifier.stop();
+
+    // 환자 기록이 없거나, 기록의 watchId 가 지켜보기와 다르거나, 지켜보기가 없으면 거짓이다
+    for (const [name, record, watch] of [
+      ['환자 기록 없음', null, watchOf()],
+      ['다른 watchId', patientOf({ watchId: OTHER }), watchOf()],
+      ['지켜보기 없음', patientOf(), null],
+    ]) {
+      setup();
+      const runStore = { ...store, readPatientPush: () => record, readGuardianWatch: () => watch };
+      assert.deepEqual(runToDeadline(runStore).at(-1), [PASSED, { sharedBackTag: false }], name);
+    }
+  });
+
+  test('환자 기록이 끄는 중이거나 지켜보기가 REPLACED 이거나 읽다 던지면 sharedBackTag 는 거짓이다', () => {
+    // 끄는 중(pendingOff): 기록은 남아 있지만 이 기기의 환자 마감 알림은 꺼지는 중이다
+    setup();
+    writePatientOn(patientOf({ pendingOff: true }));
+    assert.equal(store.readPatientPush()?.pendingOff, true);
+    assert.deepEqual(runToDeadline(store).at(-1), [PASSED, { sharedBackTag: false }]);
+
+    // 갈아 끼움(REPLACED): 저장소가 기록을 지운다. 기록이 남아 읽혀도 지켜보기가 ON 이 아니면 거짓이다
+    setup();
+    writePatientOn();
+    assert.equal(store.writeGuardianWatch(watchOf({ state: 'REPLACED' })).ok, true);
+    assert.equal(store.readPatientPush(), null);
+    assert.deepEqual(runToDeadline(store).at(-1), [PASSED, { sharedBackTag: false }]);
+    setup();
+    const replaced = { ...store, readPatientPush: () => patientOf(), readGuardianWatch: () => watchOf({ state: 'REPLACED' }) };
+    assert.deepEqual(runToDeadline(replaced).at(-1), [PASSED, { sharedBackTag: false }]);
+
+    // 읽다 던지면 거짓이고, 배너는 그대로다. 60·30분 전 알림은 환자 기록을 읽지 않는다
+    for (const which of ['readPatientPush', 'readGuardianWatch']) {
+      setup();
+      writePatientOn();
+      let reads = 0;
+      const flaky = {
+        ...store,
+        [which]: () => {
+          reads += 1;
+          throw new Error('읽기 실패');
+        },
+      };
+      const passed = runToDeadline(flaky);
+      assert.deepEqual(passed.at(-1), [PASSED, { sharedBackTag: false }], which);
+      assert.equal(notifier.getBanner()?.kind, PASSED, which);
+      assert.equal(reads, 1, `${which}: 마감 지남을 낼 때 한 번만 읽는다`);
+    }
   });
 });

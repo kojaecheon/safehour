@@ -330,15 +330,24 @@ describe('오늘 함께 있음 (정한 값 16)', () => {
   });
 });
 
+/**
+ * 보호자 항목이 받는 실행기 결과: PUSH_RESULT 에서 환자 마감 알림만 내는 값(OFF_LOCAL, 환자 끄기의 해지 400)을 뺀 것.
+ * OFF_LOCAL 은 환자 열쇠(PATIENT_KEY)의 결과 줄과 환자 동작의 반환값에만 나온다(lib/notify/guardianPush.js)
+ */
+const GUARDIAN_RESULTS = Object.freeze(Object.values(PUSH_RESULT).filter((result) => result !== PUSH_RESULT.OFF_LOCAL));
+
 describe('결과 줄 (정한 값 5, 실행기 결과)', () => {
-  test('PUSH_RESULT 의 모든 값에 결과 줄 문구가 있고 그 문구는 네 언어가 있다', () => {
-    for (const result of Object.values(PUSH_RESULT)) {
+  test('PUSH_RESULT 의 보호자 쪽 모든 값에 결과 줄 문구가 있고 그 문구는 네 언어가 있다', () => {
+    for (const result of GUARDIAN_RESULTS) {
       const key = PUSH_RESULT_LINE[result];
       assert.ok(typeof key === 'string', `${result} 의 결과 줄 문구가 없다`);
       assert.ok(UI_TEXT[key], `${key} 가 사전에 없다`);
       for (const lang of LANGS) assert.ok(UI_TEXT[key][lang]?.trim(), `${key}.${lang}`);
     }
-    assert.deepEqual(Object.keys(PUSH_RESULT_LINE).sort(), Object.values(PUSH_RESULT).sort());
+    assert.deepEqual(Object.keys(PUSH_RESULT_LINE).sort(), [...GUARDIAN_RESULTS].sort());
+    // 환자 쪽에서만 나오는 값은 보호자 항목이 받지 않는다(받으면 줄이 없다)
+    assert.equal(PUSH_RESULT_LINE[PUSH_RESULT.OFF_LOCAL], undefined);
+    assert.equal(view({ lastResult: PUSH_RESULT.OFF_LOCAL }).result, null);
   });
 
   test('결과마다 그 줄을 보이고, 실패는 alert, 나머지는 status 다', () => {
@@ -360,7 +369,7 @@ describe('결과 줄 (정한 값 5, 실행기 결과)', () => {
       MUTE_ON: { sub: SUB, status: { date: TODAY, confirmed: [], muted: true, active: true, atMs: 1 } },
       MUTE_OFF: { sub: SUB },
     };
-    for (const result of Object.values(PUSH_RESULT)) {
+    for (const result of GUARDIAN_RESULTS) {
       const model = view({ lastResult: result, ...(FITS[result] ?? {}) });
       const key = PUSH_RESULT_LINE[result];
       if (result === PUSH_RESULT.ON) {
@@ -914,7 +923,9 @@ describe('부품 경계 (components/AGENTS.md, 시안 보드 경계와 같은 �
     walk(dir);
     walk(join(ROOT, 'app'));
     const users = files
-      .filter((file) => /\buseGuardianPush\b/.test(readFileSync(file, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')))
+      // 훅 이름이 나오는 곳(불러오기, 별칭 불러오기, 부르기)을 센다. 같은 모듈에서 usePatientPush 만 불러오는 import 경로
+      // ('…/useGuardianPush.js')는 세지 않는다. 부르기(이름 뒤 여는 괄호)만 세면 별칭 불러오기(as)를 놓친다
+      .filter((file) => /\buseGuardianPush\b(?!\.js)/.test(readFileSync(file, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')))
       .map((file) => file.slice(ROOT.length + 1));
     assert.deepEqual(users, ['components/guardian/GuardianPushItem.js']);
   });

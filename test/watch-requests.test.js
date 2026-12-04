@@ -20,9 +20,11 @@ import {
   normalizeDue,
   normalizeMute,
   normalizeRegister,
+  normalizeRemind,
   normalizeRemove,
   normalizeStatus,
   normalizeSubscribe,
+  normalizeUnremind,
   normalizeUnsubscribe,
   readJsonBody,
 } from '../lib/server/watch/requests.js';
@@ -125,6 +127,7 @@ describe('본문 허용 목록', () => {
       watchKey: WATCH_KEY,
       date: '2026-11-20',
       time: '14:30',
+      role: 'guardian',
     });
     assert.deepEqual(normalizeBack({ ...REGISTER, date: '2026-11-20', by: '14:30', undo: true }).value.undo, true);
   });
@@ -225,6 +228,76 @@ describe('본문 허용 목록', () => {
       ok: false,
       field: 'subscription.keys',
     });
+  });
+
+  test('normalizeRemind 는 watchId, writeToken, subscription, lang 넷만 받고 구독 규칙은 normalizeSubscribe 와 같다', () => {
+    const base = subscribeBody();
+    const result = normalizeRemind({ ...base, writeToken: IDS.writeToken, name: '환자', lat: 37.5, subId: SUB_ID });
+    assert.equal(result.ok, true);
+    assert.deepEqual(Object.keys(result.value).sort(), ['lang', 'subscription', 'watchId', 'writeToken']);
+    assert.deepEqual(Object.keys(result.value.subscription).sort(), ['auth', 'endpoint', 'p256dh']);
+    // 구독과 언어는 보호자 구독과 같은 값으로 읽는다
+    const guardian = normalizeSubscribe(base);
+    assert.deepEqual(result.value.subscription, guardian.value.subscription);
+    assert.equal(result.value.lang, guardian.value.lang);
+    assert.equal(result.value.writeToken, IDS.writeToken);
+    // 받은 객체를 그대로 넘기지 않는다
+    assert.notEqual(result.value.subscription, base.subscription);
+
+    // 쓰기 토큰이 없거나 형식이 틀리면 그 필드다
+    assert.deepEqual(normalizeRemind(base), { ok: false, field: 'writeToken' });
+    assert.deepEqual(normalizeRemind({ ...base, writeToken: 'short' }), { ok: false, field: 'writeToken' });
+    assert.deepEqual(normalizeRemind({ ...base, watchId: 'x', writeToken: IDS.writeToken }), { ok: false, field: 'watchId' });
+
+    // 구독·언어의 판정과 field 가 normalizeSubscribe 와 같다
+    const compressed = Buffer.concat([Buffer.from([0x02]), randomBytes(32)]).toString('base64url');
+    const variants = [
+      subscribeBody({ p256dh: compressed }),
+      subscribeBody({ p256dh: 'not base64!' }),
+      subscribeBody({ auth: randomBytes(15).toString('base64url') }),
+      subscribeBody({ endpoint: `https://fcm.googleapis.com/${'a'.repeat(2030)}` }),
+      subscribeBody({ endpoint: `https://fcm.googleapis.com/${'a'.repeat(2020)}` }),
+      subscribeBody({ endpoint: '' }),
+      subscribeBody({ lang: 'fr' }),
+      subscribeBody({ lang: 'en' }),
+      { ...subscribeBody(), subscription: { endpoint: 'https://x' } },
+      { ...subscribeBody(), subscription: null },
+      { ...subscribeBody(), subscription: [] },
+    ];
+    for (const body of variants) {
+      assert.deepEqual(normalizeRemind({ ...body, writeToken: IDS.writeToken }).ok, normalizeSubscribe(body).ok);
+      assert.deepEqual(normalizeRemind({ ...body, writeToken: IDS.writeToken }).field, normalizeSubscribe(body).field);
+    }
+  });
+
+  test('normalizeUnremind 는 watchId, writeToken 둘만 받는다', () => {
+    assert.deepEqual(normalizeUnremind({ watchId: IDS.watchId, writeToken: IDS.writeToken, subscription: { endpoint: 'https://x' }, all: true }), {
+      ok: true,
+      value: { watchId: IDS.watchId, writeToken: IDS.writeToken },
+    });
+    assert.deepEqual(normalizeUnremind({ watchId: IDS.watchId }), { ok: false, field: 'writeToken' });
+    assert.deepEqual(normalizeUnremind({ watchId: IDS.watchId, writeToken: 'short' }), { ok: false, field: 'writeToken' });
+    assert.deepEqual(normalizeUnremind({ writeToken: IDS.writeToken }), { ok: false, field: 'watchId' });
+    // 원형에서 오는 값은 필드로 읽지 않는다
+    assert.deepEqual(normalizeUnremind(Object.create({ watchId: IDS.watchId, writeToken: IDS.writeToken })), {
+      ok: false,
+      field: 'watchId',
+    });
+  });
+
+  test('normalizeDue 는 r 이 없거나 "p" 일 때만 받는다', () => {
+    const body = { k: WATCH_KEY, d: '2026-11-20', t: '14:30' };
+    assert.deepEqual(normalizeDue(body), { ok: true, value: { watchKey: WATCH_KEY, date: '2026-11-20', time: '14:30', role: 'guardian' } });
+    assert.deepEqual(normalizeDue({ ...body, r: 'p' }), {
+      ok: true,
+      value: { watchKey: WATCH_KEY, date: '2026-11-20', time: '14:30', role: 'patient' },
+    });
+    for (const r of ['g', 'P', 'patient', 'guardian', '', null, 1, true, ['p'], { p: 1 }]) {
+      assert.deepEqual(normalizeDue({ ...body, r }), { ok: false, field: 'r' }, JSON.stringify(r));
+    }
+    // 원형에서 오는 r 은 없는 것으로 본다
+    const inherited = Object.assign(Object.create({ r: 'p' }), body);
+    assert.equal(normalizeDue(inherited).value.role, 'guardian');
   });
 
   test('readJsonBody: 16KB 를 넘거나 JSON 이 아니거나 배열이면 실패다', async () => {
@@ -343,11 +416,14 @@ describe('기록 한 줄', () => {
       'watch.cron',
       'watch.deadlines',
       'watch.due',
+      'watch.due.patient',
       'watch.mute',
       'watch.register',
+      'watch.remind',
       'watch.remove',
       'watch.status',
       'watch.subscribe',
+      'watch.unremind',
       'watch.unsubscribe',
     ]);
   });

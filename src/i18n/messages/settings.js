@@ -229,6 +229,92 @@ export const messages = {
     zh: '未能删除。请稍后重试。',
   },
 
+  // ── 서버 알림 절의 '앱이 닫혀 있어도 마감 알림 받기' 항목 (계획 2026-11-18 Task 7, ja·zh 검수 전) ──
+  // 버튼 이름, 아이폰 넷째 단계, 결과 줄. 전달 상태를 말하는 문장은 safety 블록에 있다(components/settings/patientPushView.js)
+  'settings.patientPushTitle': {
+    ko: '앱이 닫혀 있어도 마감 알림 받기',
+    en: 'Get return time alerts even when the app is closed',
+    ja: 'アプリが閉じていても戻り期限の通知を受け取る',
+    zh: '应用关闭时也接收返回截止提醒',
+  },
+  // 아이폰 Safari 탭: guardian.pushIosStep1~3 다음 넷째 단계(정한 값 22)
+  'settings.patientPushIosStep4': {
+    ko: '홈 화면 앱은 Safari와 저장 공간이 따로라, 체류와 서버 알림을 홈 화면 앱에서 다시 설정한 뒤 이 항목을 켜세요.',
+    en: 'The Home Screen app keeps its data separately from Safari, so set up your stay and server alerts again in the Home Screen app, then turn this on.',
+    ja: 'ホーム画面のアプリはSafariと保存領域が別なので、ホーム画面のアプリで滞在とサーバー通知を設定し直してから、この項目をオンにします。',
+    zh: '主屏幕应用与Safari的存储空间是分开的，请在主屏幕应用中重新设置停留信息和服务器提醒，然后开启此项。',
+  },
+  'settings.patientPushRenew': {
+    ko: '다시 켜기',
+    en: 'Turn on again',
+    ja: 'もう一度オンにする',
+    zh: '重新开启',
+  },
+  'settings.patientPushReload': {
+    ko: '새로 고침',
+    en: 'Reload',
+    ja: '再読み込み',
+    zh: '刷新',
+  },
+  'settings.patientPushDenied': {
+    ko: '이 브라우저에서 알림이 차단돼 있어요. 브라우저 설정에서 SafeHour 알림을 허용한 뒤 다시 켜 주세요.',
+    en: 'Notifications are blocked in this browser. Allow notifications for SafeHour in your browser settings, then turn this on again.',
+    ja: 'このブラウザでは通知がブロックされています。ブラウザの設定でSafeHourの通知を許可してから、もう一度オンにしてください。',
+    zh: '此浏览器已阻止通知。请在浏览器设置中允许SafeHour的通知后再重新开启。',
+  },
+  'settings.patientPushUnsupported': {
+    ko: '이 브라우저에서는 앱이 닫혀 있을 때 알림을 받을 수 없어요.',
+    en: "This browser can't get alerts while the app is closed.",
+    ja: 'このブラウザでは、アプリが閉じているときに通知を受け取れません。',
+    zh: '此浏览器无法在应用关闭时接收提醒。',
+  },
+  'settings.patientPushSwNotReady': {
+    ko: '앱을 새로 고친 뒤 다시 켜 주세요.',
+    en: 'Reload the app, then turn this on again.',
+    ja: 'アプリを再読み込みしてから、もう一度オンにしてください。',
+    zh: '请刷新应用后再重新开启。',
+  },
+  'settings.patientPushFailed': {
+    ko: '이 휴대폰에서 알림 주소를 만들지 못했어요. 앱을 새로 고친 뒤 다시 시도해 주세요.',
+    en: "This phone couldn't create an alert address. Reload the app and try again.",
+    ja: 'このスマートフォンで通知先を作成できませんでした。アプリを再読み込みしてから、もう一度お試しください。',
+    zh: '此手机未能创建通知接收地址。请刷新应用后再试。',
+  },
+  'settings.patientPushRateLimited': {
+    ko: '요청이 많아 지금은 켜지 못했어요. 잠시 뒤 다시 시도해 주세요.',
+    en: "Too many requests, so this didn't turn on. Please try again in a little while.",
+    ja: 'リクエストが多いため、今はオンにできませんでした。しばらくしてから、もう一度お試しください。',
+    zh: '请求过多，暂时无法开启。请稍后再试。',
+  },
+  'settings.patientPushNetwork': {
+    ko: '연결되지 않아 켜지 못했어요. 연결된 뒤 다시 시도해 주세요.',
+    en: "You're offline, so this didn't turn on. Try again once you're connected.",
+    ja: '接続されていないため、オンにできませんでした。接続してから、もう一度お試しください。',
+    zh: '未连接网络，无法开启。请连接后再试。',
+  },
+  'settings.patientPushUnavailable': {
+    ko: '지금 켜지 못했어요. 잠시 뒤 다시 시도해 주세요.',
+    en: "Couldn't turn this on right now. Please try again later.",
+    ja: '今はオンにできませんでした。しばらくしてから、もう一度お試しください。',
+    zh: '暂时无法开启。请稍后再试。',
+  },
+  // 실행기 결과 GONE(404): 이 휴대폰의 서버 알림 정보가 서버에 없다(다른 기기가 다시 설정했을 수 있다).
+  // 켜기 실패뿐 아니라 받는 중에 다시 맞추기·다시 켜기가 남기기도 해서 켜기와 무관하게 읽히게 쓴다(Task 7 검토, ja·zh 검수 전)
+  'settings.patientPushGone': {
+    ko: '서버에서 이 휴대폰의 서버 알림을 찾지 못했어요. 다른 기기에서 서버 알림을 다시 설정했을 수 있어요.',
+    en: "The server couldn't find this phone's server alerts. Server alerts may have been set up again on another device.",
+    ja: 'サーバーでこのスマートフォンのサーバー通知が見つかりませんでした。別の端末でサーバー通知が設定し直された可能性があります。',
+    zh: '服务器上找不到此手机的服务器提醒。服务器提醒可能已在其他设备上重新设置。',
+  },
+  // 실행기 결과 OFF: 화면을 연 뒤 서버 알림 스위치가 꺼져 켜기·다시 켜기가 끝나지 못했다(절은 아직 켜져 있다고 보일 수 있다).
+  // ja·zh 검수 전
+  'settings.patientPushServerOff': {
+    ko: '서버 알림이 지금 멈춰 있어 켜지 못했어요.',
+    en: "Server alerts are paused right now, so this didn't turn on.",
+    ja: 'サーバー通知が現在止まっているため、オンにできませんでした。',
+    zh: '服务器提醒目前已暂停，因此无法开启。',
+  },
+
   // ── 더보기 (/more) ──
   'settings.moreHeader': { ko: '더보기', en: 'More', ja: 'その他', zh: '更多' },
   'settings.moreMenuAria': { ko: '더보기 메뉴', en: 'More menu', ja: 'その他のメニュー', zh: '更多菜单' },
@@ -346,5 +432,70 @@ export const safety = {
     en: 'Server alerts could not be turned off. Check your connection and sign-in, then try again.',
     ja: 'サーバー通知をオフにできませんでした。接続とログインを確認してから、もう一度お試しください。',
     zh: '未能关闭服务器提醒。请检查网络连接和登录状态后重试。',
+  },
+  // '앱이 닫혀 있어도 마감 알림 받기' 항목(계획 2026-11-18 Task 7, ja·zh 검수 전). 이 휴대폰에 마감 알림이 오는지, 서버에 무엇을
+  // 보관하는지를 말하는 문장이라 두 언어로 보인다
+  'settings.patientPushOn': {
+    ko: '이 휴대폰에서 앱이 닫혀 있어도 복귀 마감 시각에 알림을 받아요.',
+    en: 'This phone gets an alert at your return time even when the app is closed.',
+    ja: 'このスマートフォンでは、アプリが閉じていても戻り期限の時刻に通知を受け取ります。',
+    zh: '即使应用已关闭，此手机也会在返回截止时间收到提醒。',
+  },
+  'settings.patientPushOffDone': {
+    ko: '껐어요. 서버에서 이 휴대폰의 알림 주소를 지웠어요.',
+    en: "Turned off. We deleted this phone's alert address from the server.",
+    ja: 'オフにしました。サーバーからこのスマートフォンの通知先を削除しました。',
+    zh: '已关闭。已从服务器删除此手机的通知接收地址。',
+  },
+  // 해지를 서버가 받지 않아(400) 이 휴대폰 기록만 지웠다. 서버에서 지웠다고 말하지 않는다(전체 검토 보안 Low 1).
+  // '서버 알림 끄기' 버튼은 항목이 보일 때는 이 줄 아래, 항목이 숨었을 때는 위에 있어 위치 말은 쓰지 않는다. ja·zh 검수 전
+  'settings.patientPushOffLocal': {
+    ko: '이 휴대폰에서 껐어요. 서버에서는 지우지 못했어요. 마감 알림이 계속 오면 서버 알림을 꺼 주세요.',
+    en: "Turned off on this phone. We couldn't delete it from the server. If return time alerts keep coming, turn off server alerts.",
+    ja: 'このスマートフォンではオフにしました。サーバーからは削除できませんでした。期限の通知が届き続ける場合は、サーバー通知をオフにしてください。',
+    zh: '已在此手机上关闭。未能从服务器删除。如果仍持续收到截止提醒，请关闭服务器提醒。',
+  },
+  // 끄는 중이면 결과와 무관하게 보인다(서버 해지가 닿기 전까지 알림이 올 수 있다)
+  'settings.patientPushOffPending': {
+    ko: '이 휴대폰에서는 껐어요. 연결되면 서버에서도 지워요. 그 전까지 마감 알림이 올 수 있어요.',
+    en: "Turned off on this phone. We'll delete it from the server once you're online. Until then, return time alerts may still arrive.",
+    ja: 'このスマートフォンではオフにしました。接続されたらサーバーからも削除します。それまでは期限の通知が届くことがあります。',
+    zh: '已在此手机上关闭。连接网络后也会从服务器删除。在此之前仍可能收到截止提醒。',
+  },
+  // 켜진 기록이 있는데 서버 알림 스위치가 꺼졌다고 서버가 답했을 때. 절의 멈춤 줄(settings.serverPushPaused) 바로 뒤에 늘 함께
+  // 보이므로 그 줄을 되풀이하지 않고 이 휴대폰에 미치는 영향만 말한다('그동안'은 절 줄의 '멈춰 있는' 동안이다, Task 7 검토,
+  // ja·zh 검수 전)
+  'settings.patientPushPaused': {
+    ko: '그동안 앱이 닫혀 있으면 이 휴대폰에 마감 알림이 오지 않아요. 앱이 열려 있을 때 알림은 그대로 받아요.',
+    en: "While they are paused, this phone won't get return time alerts when the app is closed. You still get alerts while the app is open.",
+    ja: 'その間、アプリが閉じていると、このスマートフォンに期限の通知は届きません。アプリが開いているときの通知はこれまでどおり受け取れます。',
+    zh: '在此期间，应用关闭时此手机不会收到截止提醒。应用打开时仍会照常收到提醒。',
+  },
+  // 켜진 기록이 있는데 다시 켜기가 필요할 때(설정 키가 바뀌었거나 브라우저 구독이 없다). guardian.pushRenew 와 같은 뜻이고
+  // 이 휴대폰에 알림이 오는지를 말하는 문장이라 두 언어로 보인다(Task 7 검토, ja·zh 검수 전)
+  'settings.patientPushRenewNeeded': {
+    ko: '알림 설정이 바뀌어 다시 켜야 해요. 다시 켜기 전까지 앱이 닫혀 있으면 이 휴대폰에 마감 알림이 오지 않아요.',
+    en: "Alert settings changed, so you need to turn this on again. Until you do, this phone won't get return time alerts while the app is closed.",
+    ja: '通知の設定が変わったため、もう一度オンにする必要があります。オンにし直すまでは、アプリが閉じているとこのスマートフォンに期限の通知は届きません。',
+    zh: '提醒设置已变更，需要重新开启。重新开启之前，应用关闭时此手机不会收到截止提醒。',
+  },
+  'settings.patientPushPermissionLost': {
+    ko: '알림 권한이 꺼져 마감 알림도 껐어요.',
+    en: 'Notification permission was turned off, so we turned off return time alerts too.',
+    ja: '通知の許可がオフになったため、期限の通知もオフにしました。',
+    zh: '通知权限已关闭，因此截止提醒也已关闭。',
+  },
+  // 항목이 보이는 동안 늘 보인다(정한 값 23, 배지 없이 conditions.consentLegalReview 와 함께)
+  'settings.patientPushNoGuarantee': {
+    ko: '알림은 늦거나 오지 않을 수 있어요. 복귀 마감 시각은 직접 챙겨 주세요.',
+    en: 'Alerts may be late or may not arrive. Keep track of your return time yourself.',
+    ja: '通知は遅れたり、届かなかったりすることがあります。戻り期限の時刻はご自身でも確認してください。',
+    zh: '提醒可能会延迟或无法送达。请自行留意返回截止时间。',
+  },
+  'settings.patientPushStored': {
+    ko: '이 휴대폰의 알림 주소를 SafeHour 서버에 보관합니다. 이 알림이나 서버 알림을 끄면, 또는 출국 7일 뒤 지워집니다.',
+    en: "We keep this phone's alert address on the SafeHour server. It is deleted when you turn off this alert or server alerts, or 7 days after you leave Korea.",
+    ja: 'このスマートフォンの通知先をSafeHourのサーバーに保管します。この通知かサーバー通知をオフにすると、または出国7日後に削除されます。',
+    zh: '此手机的通知接收地址会保存在SafeHour服务器上。关闭此提醒或服务器提醒时，或出境7天后会被删除。',
   },
 };

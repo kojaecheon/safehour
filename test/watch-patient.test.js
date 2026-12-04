@@ -11,9 +11,12 @@ import {
   markBack,
   putDeadlines,
   registerWatch,
+  subscribePatient,
+  unsubscribePatient,
 } from '../lib/server/watch/patient.js';
 import {
   DAY_FIELD,
+  SUB_ROLE,
   addOwnerWatch,
   indexMembers,
   ownerWatchKeys,
@@ -23,7 +26,7 @@ import {
   watchExpiryUnix,
   writeSub,
 } from '../lib/server/watch/records.js';
-import { newSubId, ownerHashOf, rateKeyOf, watchKeyOf, writeHashOf } from '../lib/server/watch/keys.js';
+import { SUB_ID_RE, newSubId, ownerHashOf, rateKeyOf, watchKeyOf, writeHashOf } from '../lib/server/watch/keys.js';
 import { KvError } from '../lib/server/watch/kv.js';
 import { DUE_OUTCOME, processDue } from '../lib/server/watch/due.js';
 import { EARLY_TOLERANCE_MS, armIndexedDates, fireAtMs } from '../lib/server/watch/arm.js';
@@ -567,12 +570,12 @@ test('마감: 출국일을 늘리는 업로드가 만료 맞추기에서 실패�
   const ctx = testCtx();
   assert.deepEqual(await register(ctx, { expiresOn: '2026-11-21' }), { ok: true, expiresOn: '2026-11-21' });
   await subscribe(ctx, { expiresOn: '2026-11-21' });
-  // touchExpiry 배치(지켜보기·구독 EXPIREAT 둘)만 한 번 실패한다
+  // touchExpiry 배치(지켜보기·구독·환자 구독 EXPIREAT 셋)만 한 번 실패한다
   const inner = ctx.kv;
   let failed = false;
   ctx.kv = {
     async exec(batch) {
-      if (!failed && batch.length === 2 && batch.every((c) => c[0] === 'EXPIREAT')) {
+      if (!failed && batch.length === 3 && batch.every((c) => c[0] === 'EXPIREAT')) {
         failed = true;
         throw new KvError('KV_UNAVAILABLE');
       }
@@ -1281,6 +1284,324 @@ test('내 정보 전체 삭제: 그 계정의 지켜보기만 지운다', async 
   assert.deepEqual(await ownerWatchKeys(ctx, ownerHashOf(IDS.otherAccountKey, SECRET)), [theirKey]);
   // 지울 것이 없으면 0 이다
   assert.deepEqual(await deleteOwnedWatches(ctx, { accountKey: IDS.accountKey }), { ok: true, deleted: 0 });
+});
+
+// ---- 환자 마감 알림 구독 ----
+
+/** 환자 기기의 마감 알림 구독을 넣는다(쓰기 토큰 인증) */
+function remind(ctx, overrides = {}) {
+  const { subscription } = subscriptionFixture();
+  return subscribePatient(ctx, {
+    watchId: IDS.watchId,
+    writeToken: IDS.writeToken,
+    subscription,
+    lang: 'ko',
+    ...overrides,
+  });
+}
+
+function unremind(ctx, overrides = {}) {
+  return unsubscribePatient(ctx, { watchId: IDS.watchId, writeToken: IDS.writeToken, ...overrides });
+}
+
+const readPatientSub = (ctx, watchKey = WATCH_KEY) => readSub(ctx, watchKey, { role: SUB_ROLE.PATIENT });
+const MOZILLA = 'https://updates.push.services.mozilla.com/wpush/v2/fixture-patient';
+
+test('환자 구독: 토큰이 맞으면 { ok: true } 이고 봉인한 환자 구독을 저장한다', async () => {
+  const ctx = testCtx();
+  await register(ctx);
+  const commands = recordKv(ctx);
+  const { subscription } = subscriptionFixture();
+  const result = await remind(ctx, { subscription, lang: 'en' });
+  assert.deepEqual(result, { ok: true });
+  const stored = await readPatientSub(ctx);
+  assert.deepEqual(
+    { endpoint: stored.endpoint, p256dh: stored.p256dh, auth: stored.auth, lang: stored.lang },
+    { ...subscription, lang: 'en' },
+  );
+  assert.match(stored.subId, SUB_ID_RE);
+  // 보호자 구독 자리는 건드리지 않는다
+  assert.equal(await readSub(ctx, WATCH_KEY), null);
+  // 저장소로 나간 값에 구독 원문과 식별 값이 없다(봉인했다)
+  const out = JSON.stringify(commands);
+  for (const raw of [subscription.endpoint, subscription.p256dh, subscription.auth, IDS.watchId, IDS.writeToken]) {
+    assert.ok(!out.includes(raw), raw.slice(0, 8));
+  }
+  // 결과에는 subId 도 식별 값도 없다
+  assert.ok(!JSON.stringify(result).includes(stored.subId));
+});
+
+test('환자 구독: 틀린 토큰과 없는 watchId 는 같은 NOT_FOUND 이고 remindBad 를 센다', async () => {
+  const ctx = testCtx();
+  await register(ctx);
+  const cases = [
+    { name: '틀린 토큰', overrides: { writeToken: otherToken(1) } },
+    { name: '모르는 id', overrides: { watchId: otherWatchId(1) } },
+  ];
+  const shapes = [];
+  for (const c of cases) {
+    const commands = recordKv(ctx);
+    for (let i = 0; i < 30; i += 1) assert.deepEqual(await remind(ctx, c.overrides), NOT_FOUND, c.name);
+    assert.deepEqual(await remind(ctx, c.overrides), RATE_LIMITED, c.name);
+    // 저장소에 가는 명령의 이름 순서가 같다(조회 한 번, 틀린 쪽 계수기 한 번)
+    shapes.push(commands.map((cmd) => cmd[0]).join(','));
+  }
+  assert.equal(shapes[0], shapes[1]);
+  assert.equal(await readPatientSub(ctx), null);
+  // 틀린 쪽이 넘쳐도 맞는 토큰의 구독은 받는다(remind 를 따로 센다)
+  assert.deepEqual(await remind(ctx), { ok: true });
+
+  // 해지는 삭제 경로라 틀린 토큰도 세지 않는다(다른 삭제 경로와 같다). 구독 쪽 remindBad 를 쓰지도 않는다
+  const other = testCtx();
+  await register(other);
+  for (let i = 0; i < 15; i += 1) assert.deepEqual(await remind(other, { writeToken: otherToken(1) }), NOT_FOUND);
+  const unremindCommands = recordKv(other);
+  for (let i = 0; i < 31; i += 1) assert.deepEqual(await unremind(other, { writeToken: otherToken(1) }), NOT_FOUND);
+  assert.ok(
+    unremindCommands.every(([name]) => name !== 'INCR' && name !== 'EXPIRE'),
+    '틀린 토큰의 해지는 계수기를 쓰지 않는다',
+  );
+  for (let i = 0; i < 15; i += 1) assert.deepEqual(await remind(other, { writeToken: otherToken(1) }), NOT_FOUND);
+  assert.deepEqual(await remind(other, { writeToken: otherToken(1) }), RATE_LIMITED);
+  // 형식이 틀린 id 는 저장소에 묻지 않는다(세지도 않는다)
+  const commands = recordKv(other);
+  assert.deepEqual(await remind(other, { watchId: 'short' }), NOT_FOUND);
+  assert.deepEqual(await unremind(other, { watchId: 'short' }), NOT_FOUND);
+  assert.deepEqual(commands, []);
+});
+
+test('환자 구독: 시간당 10회를 넘으면 RATE_LIMITED 다', async () => {
+  const ctx = testCtx();
+  await register(ctx);
+  for (let i = 0; i < 10; i += 1) assert.deepEqual(await remind(ctx), { ok: true }, `${i + 1}번째`);
+  assert.deepEqual(await remind(ctx), RATE_LIMITED);
+  // 다음 창에서는 다시 받는다
+  ctx.clock.advanceMin(60);
+  assert.deepEqual(await remind(ctx), { ok: true });
+});
+
+test('환자 구독: 허용 목록 밖 endpoint 는 BAD_REQUEST 이고 저장하지 않는다', async () => {
+  const ctx = testCtx();
+  await register(ctx);
+  await deadlines(ctx, [{ date: TODAY, deadlines: ['14:30'] }]);
+  const before = ctx.scheduler.calls.length;
+  const { subscription } = subscriptionFixture();
+  for (const endpoint of [
+    'https://evil.example/push',
+    'https://fcm.googleapis.com.evil.example/fcm/send/x',
+    'https://evil.example/fcm.googleapis.com/x',
+    'https://fcm.googleapis.com@evil.example/x',
+    'https://127.0.0.1/x',
+    'https://fcm.googleapis.com:8443/fcm/send/x',
+    'http://fcm.googleapis.com/fcm/send/x',
+  ]) {
+    assert.deepEqual(await remind(ctx, { subscription: { ...subscription, endpoint } }), BAD_REQUEST, endpoint);
+  }
+  assert.deepEqual(await remind(ctx, { lang: '' }), BAD_REQUEST);
+  assert.equal(await readPatientSub(ctx), null);
+  assert.equal(ctx.scheduler.calls.length, before);
+});
+
+test('환자 구독: 다시 구독하면 덮어쓰고 이전 기기 알림을 보내지 않는다', async () => {
+  const ctx = testCtx();
+  await register(ctx);
+  assert.deepEqual(await remind(ctx), { ok: true });
+  const first = await readPatientSub(ctx);
+  const { subscription } = subscriptionFixture();
+  assert.deepEqual(await remind(ctx, { subscription: { ...subscription, endpoint: MOZILLA }, lang: 'ja' }), { ok: true });
+  const second = await readPatientSub(ctx);
+  assert.equal(second.endpoint, MOZILLA);
+  assert.equal(second.lang, 'ja');
+  assert.notEqual(second.subId, first.subId);
+  assert.equal(ctx.push.sent.length, 0);
+});
+
+test('환자 구독 뒤 어제·오늘 환자 예약을 건다', async () => {
+  const ctx = testCtx();
+  await register(ctx);
+  await deadlines(ctx, [
+    { date: TODAY, deadlines: ['23:55'] },
+    { date: TOMORROW, deadlines: ['10:00'] },
+    { date: '2026-11-22', deadlines: ['09:00'] },
+  ]);
+  // 환자 구독이 없을 때는 보호자 예약만 걸렸다
+  assert.ok(ctx.scheduler.calls.every((c) => !Object.hasOwn(c.body, 'r')));
+  const before = ctx.scheduler.calls.length;
+  // 자정 넘어 00:10(KST): 어제 23:55 마감은 늦은 한도(00:55) 안이다
+  at(ctx, '2026-11-21T00:10:00');
+  assert.deepEqual(await remind(ctx), { ok: true });
+  const patient = ctx.scheduler.calls.slice(before);
+  assert.deepEqual(
+    patient.map((c) => c.body),
+    [
+      { k: WATCH_KEY, d: TODAY, t: '23:55', r: 'p' },
+      { k: WATCH_KEY, d: TOMORROW, t: '10:00', r: 'p' },
+    ],
+  );
+  // 지난 마감은 지금으로, 남은 마감은 마감 시각 자체로 건다
+  assert.equal(patient[0].notBeforeMs, ctx.now());
+  assert.equal(patient[1].notBeforeMs, Date.parse('2026-11-21T10:00:00+09:00'));
+  assert.equal((await readDay(ctx, WATCH_KEY, TODAY)).patientArmed['23:55'], 'm3');
+  assert.equal((await readDay(ctx, WATCH_KEY, TOMORROW)).patientArmed['10:00'], 'm4');
+  // 모레는 걸지 않는다
+  assert.deepEqual((await readDay(ctx, WATCH_KEY, '2026-11-22')).patientArmed, {});
+  // 다시 구독해도 이미 건 마감은 다시 걸지 않는다
+  assert.deepEqual(await remind(ctx), { ok: true });
+  assert.equal(ctx.scheduler.calls.length, before + 2);
+});
+
+test('환자 구독 해지: 토큰이 맞으면 환자 구독이 없어도 ok, 보호자 구독은 남는다', async () => {
+  const ctx = testCtx();
+  await register(ctx);
+  await subscribe(ctx);
+  assert.deepEqual(await unremind(ctx), { ok: true });
+  assert.deepEqual(await remind(ctx), { ok: true });
+  assert.ok(await readPatientSub(ctx));
+  assert.deepEqual(await unremind(ctx), { ok: true });
+  assert.equal(await readPatientSub(ctx), null);
+  assert.ok(await readSub(ctx, WATCH_KEY));
+  // 스위치와 무관하고, 맞는 토큰은 횟수 제한이 없다(remind 10, remindBad 30 을 넘겨 불러도 된다)
+  ctx.enabled = false;
+  for (let i = 0; i < 41; i += 1) assert.deepEqual(await unremind(ctx), { ok: true }, `${i + 1}번째`);
+  // 틀린 토큰은 NOT_FOUND 이고 아무것도 지우지 않는다
+  ctx.enabled = true;
+  assert.deepEqual(await remind(ctx), { ok: true });
+  assert.deepEqual(await unremind(ctx, { writeToken: otherToken(1) }), NOT_FOUND);
+  assert.ok(await readPatientSub(ctx));
+  assert.deepEqual(Object.keys(await unremind(ctx)), ['ok']);
+});
+
+test('다시 등록이 같은 토큰이면(응답을 잃은 재시도) 환자 구독을 남긴다', async () => {
+  const ctx = testCtx();
+  await register(ctx);
+  assert.deepEqual(await remind(ctx), { ok: true });
+  const before = await readPatientSub(ctx);
+  assert.deepEqual(await register(ctx), { ok: true, expiresOn: EXPIRES_ON });
+  const after = await readPatientSub(ctx);
+  assert.ok(after, '같은 토큰의 다시 등록은 환자 구독을 지우지 않는다');
+  assert.equal(after.subId, before.subId);
+  // 같은 토큰으로 해지도 된다
+  assert.deepEqual(await unremind(ctx), { ok: true });
+  assert.equal(await readPatientSub(ctx), null);
+});
+
+test('다시 등록(같은 watchId, 새 토큰)은 환자 구독을 지우고 보호자 구독은 남긴다', async () => {
+  const ctx = testCtx();
+  await register(ctx);
+  await subscribe(ctx);
+  assert.deepEqual(await remind(ctx), { ok: true });
+  // 배치 단위로 모은다(같은 exec 인지 본다)
+  const batches = [];
+  const inner = ctx.kv;
+  ctx.kv = {
+    async exec(batch) {
+      batches.push(batch.map((c) => [...c]));
+      return inner.exec(batch);
+    },
+  };
+  const newToken = otherToken(2);
+  assert.deepEqual(await register(ctx, { writeToken: newToken }), { ok: true, expiresOn: EXPIRES_ON });
+  assert.equal(await readPatientSub(ctx), null);
+  assert.ok(await readSub(ctx, WATCH_KEY));
+  const dropped = batches.find((batch) =>
+    batch.some(([name, key]) => name === 'DEL' && key === ctx.keys.patientSub(WATCH_KEY)),
+  );
+  assert.ok(dropped, '환자 구독을 지운 배치가 있다');
+  assert.ok(dropped.some(([name, key]) => name === 'SET' && key === ctx.keys.watch(WATCH_KEY)), '지켜보기를 쓰는 같은 exec');
+
+  // 옛 토큰으로는 다시 구독도 해지도 못한다
+  assert.deepEqual(await remind(ctx), NOT_FOUND);
+  assert.deepEqual(await unremind(ctx), NOT_FOUND);
+  // 새 토큰은 구독하고, 마감 올리기가 출국일을 바꿔도(지켜보기 덮어쓰기) 환자 구독은 남는다
+  assert.deepEqual(await remind(ctx, { writeToken: newToken }), { ok: true });
+  assert.deepEqual(await deadlines(ctx, [], { writeToken: newToken, expiresOn: '2026-11-28' }), {
+    ok: true,
+    expiresOn: '2026-11-28',
+    armFailed: 0,
+  });
+  assert.equal((await readWatch(ctx, WATCH_KEY)).expiresOn, '2026-11-28');
+  assert.ok(await readPatientSub(ctx));
+});
+
+test('환자 구독: 쓰는 사이 지켜보기가 지워지거나 다른 토큰으로 바뀌었으면 쓴 환자 구독을 지우고 NOT_FOUND 다', async () => {
+  for (const race of ['delete', 'reregister']) {
+    const ctx = testCtx();
+    await register(ctx);
+    // 환자 구독을 쓰는 SET 직전에 지켜보기가 사라지거나 갈아 끼워진다
+    const inner = ctx.kv;
+    let raced = false;
+    ctx.kv = {
+      async exec(batch) {
+        if (!raced && batch.some(([name, key]) => name === 'SET' && key === ctx.keys.patientSub(WATCH_KEY))) {
+          raced = true;
+          ctx.kv = inner;
+          if (race === 'delete') await deleteWatch(ctx, { watchId: IDS.watchId, writeToken: IDS.writeToken });
+          else await register(ctx, { writeToken: otherToken(3) });
+        }
+        return inner.exec(batch);
+      },
+    };
+    assert.deepEqual(await remind(ctx), NOT_FOUND, race);
+    assert.equal(raced, true);
+    assert.equal(await readPatientSub(ctx), null, race);
+  }
+});
+
+test('환자 구독: 다시 등록과 겹쳐 방금 쓴 구독을 지울 때, 그 사이 새 토큰으로 다른 기기가 구독했으면 그 구독은 지우지 않는다(전체 검토 f)', async () => {
+  const ctx = testCtx();
+  await register(ctx);
+  const NEW_TOKEN = otherToken(3);
+  const { subscription } = subscriptionFixture();
+  const theirs = { ...subscription, endpoint: MOZILLA };
+  const inner = ctx.kv;
+  let raced = false;
+  ctx.kv = {
+    async exec(batch) {
+      if (raced || !batch.some(([name, key]) => name === 'SET' && key === ctx.keys.patientSub(WATCH_KEY))) return inner.exec(batch);
+      raced = true;
+      ctx.kv = inner;
+      // 이 기기의 구독 SET 직전에 다시 등록(새 토큰)이 들어오고, 직후에 새 토큰을 가진 다른 기기가 구독한다
+      await register(ctx, { writeToken: NEW_TOKEN });
+      const out = await inner.exec(batch);
+      assert.deepEqual(await remind(ctx, { writeToken: NEW_TOKEN, subscription: theirs, lang: 'en' }), { ok: true });
+      return out;
+    },
+  };
+  assert.deepEqual(await remind(ctx), NOT_FOUND);
+  assert.equal(raced, true);
+  const stored = await readPatientSub(ctx);
+  assert.equal(stored?.endpoint, MOZILLA, '다른 기기의 새 구독은 남는다');
+  assert.equal(stored.lang, 'en');
+});
+
+test('deleteWatch 와 deleteOwnedWatches 는 환자 구독을 지우고 r: 예약을 취소한다', async () => {
+  const ctx = testCtx();
+  await register(ctx);
+  await deadlines(ctx, [{ date: TODAY, deadlines: ['14:30'] }]);
+  assert.deepEqual(await remind(ctx), { ok: true });
+  const day = await readDay(ctx, WATCH_KEY, TODAY);
+  const guardianArmed = day.armed['14:30'];
+  const patientArmed = day.patientArmed['14:30'];
+  assert.ok(patientArmed);
+  assert.notEqual(guardianArmed, patientArmed);
+  assert.deepEqual(await deleteWatch(ctx, { watchId: IDS.watchId, writeToken: IDS.writeToken }), { ok: true });
+  assert.deepEqual([...ctx.scheduler.cancelled].sort(), [guardianArmed, patientArmed].sort());
+  assert.equal(await readPatientSub(ctx), null);
+
+  // 내 정보 전체 삭제도 같다
+  const second = otherWatchId(1);
+  const secondKey = watchKeyOf(second, SECRET);
+  await register(ctx, { watchId: second, writeToken: otherToken(1) });
+  await deadlines(ctx, [{ date: TODAY, deadlines: ['18:00'] }], { watchId: second, writeToken: otherToken(1) });
+  assert.deepEqual(await remind(ctx, { watchId: second, writeToken: otherToken(1) }), { ok: true });
+  const secondDay = await readDay(ctx, secondKey, TODAY);
+  const cancelledBefore = ctx.scheduler.cancelled.length;
+  assert.deepEqual(await deleteOwnedWatches(ctx, { accountKey: IDS.accountKey }), { ok: true, deleted: 1 });
+  assert.deepEqual(
+    ctx.scheduler.cancelled.slice(cancelledBefore).sort(),
+    [secondDay.armed['18:00'], secondDay.patientArmed['18:00']].sort(),
+  );
+  assert.equal(await readPatientSub(ctx, secondKey), null);
 });
 
 // ---- 공통 ----

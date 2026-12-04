@@ -565,8 +565,12 @@ describe('서버 푸시', () => {
     assert.deepEqual(Object.keys(options.data), ['url'], 'data 에는 url 하나만 둔다');
     assert.equal(options.data.url, '/g');
 
-    // A-1 이 보내는 모든 종류·언어·검수 스위치의 본문이 대체 문구로 떨어지지 않고 tag 가 그대로 실린다
+    // 서버가 보내는 모든 종류·언어·검수 스위치의 본문이 대체 문구로 떨어지지 않고 tag 와 url 이 그대로 실린다.
+    // 종류를 나열하지 않고 PUSH_KIND 전체를 돈다(종류가 늘어도 이 시험에서 조용히 빠지지 않게).
+    // 보호자 기기로 가는 종류는 sh-watch- tag 에 renotify 를 싣고 /g 를 연다. 환자 마감 알림(PATIENT_REMINDER)은 sh-back- tag 에
+    // renotify 를 싣지 않고 /today 를 연다(환자 기기 푸시 계획 정한 값 20)
     for (const kind of Object.values(PUSH_KIND)) {
+      const patient = kind === PUSH_KIND.PATIENT_REMINDER;
       for (const lang of LANGS) {
         for (const reviewed of [
           { ja: false, zh: false },
@@ -578,8 +582,10 @@ describe('서버 푸시', () => {
           assert.equal(note.title, sent.title, where);
           assert.equal(note.options.body, sent.body, where);
           assert.equal(note.options.tag, sent.tag, where);
-          assert.equal(note.options.renotify, true, where);
-          assert.equal(note.options.data.url, '/g', where);
+          assert.ok(note.options.tag.startsWith(patient ? 'sh-back-' : 'sh-watch-'), where);
+          if (patient) assert.ok(!('renotify' in note.options), where);
+          else assert.equal(note.options.renotify, true, where);
+          assert.deepEqual({ ...note.options.data }, { url: patient ? '/today' : '/g' }, where);
         }
       }
     }
@@ -735,6 +741,136 @@ describe('서버 푸시', () => {
   });
 });
 
+// ── 환자 마감 알림 푸시 (환자 기기 푸시 계획 2026-11-18 정한 값 10·20, Review Focus 4) ─────────────
+
+describe('환자 마감 알림 푸시 (sh-back)', () => {
+  async function click(worker, data) {
+    const waits = [];
+    worker.handlers.notificationclick({
+      notification: { data, close() {} },
+      waitUntil(p) {
+        waits.push(p);
+      },
+    });
+    await settle(waits);
+  }
+
+  test('sh-back 태그는 싣되 renotify 는 싣지 않는다', async () => {
+    const worker = loadWorker();
+    // 서버가 환자 기기로 보내는 모든 언어·검수 스위치의 본문이 대체 문구로 떨어지지 않고 tag 가 그대로 실린다
+    for (const lang of LANGS) {
+      for (const reviewed of [
+        { ja: false, zh: false },
+        { ja: true, zh: true },
+      ]) {
+        const sent = JSON.parse(pushPayload(PUSH_KIND.PATIENT_REMINDER, { date: '2026-11-23', time: '23:55', lang }, reviewed));
+        const where = `${lang}/${JSON.stringify(reviewed)}`;
+        const { shown, waits } = await dispatchPush(worker, sent);
+        assert.equal(shown.length, 1, where);
+        assert.equal(waits.length, 1, where);
+        const [{ title, options }] = shown;
+        assert.equal(title, sent.title, where);
+        assert.equal(options.body, sent.body, where);
+        assert.equal(options.icon, NOTIFICATION_ICON, where);
+        assert.equal(options.tag, 'sh-back-2026-11-23-23:55', where);
+        assert.ok(!('renotify' in options), `${where}: 같은 마감의 기기 알림을 소리 없이 갈아 끼운다`);
+        assert.deepEqual(Object.keys(options).sort(), ['body', 'data', 'icon', 'tag'], where);
+        assert.deepEqual({ ...options.data }, { url: '/today' }, `${where}: data 에는 url 하나만 둔다`);
+      }
+    }
+    // 대체 문구여도 형식에 맞는 sh-back tag 는 싣고, renotify 는 싣지 않는다
+    const { shown } = await dispatchPush(worker, { title: '', body: 'x', url: '/today', tag: 'sh-back-2026-11-23-18:00' });
+    assert.equal(shown[0].title, 'SafeHour');
+    assert.equal(shown[0].options.body, FALLBACK_BODY);
+    assert.equal(shown[0].options.tag, 'sh-back-2026-11-23-18:00');
+    assert.ok(!('renotify' in shown[0].options));
+  });
+
+  test('sh-watch 태그는 예전처럼 renotify 를 싣는다', async () => {
+    const worker = loadWorker();
+    for (const tag of ['sh-watch-2026-11-23-18:00', 'sh-watch-device']) {
+      const { shown } = await dispatchPush(worker, { title: 'SafeHour', body: 'Alert', url: '/g', tag });
+      assert.equal(shown[0].options.tag, tag);
+      assert.equal(shown[0].options.renotify, true, tag);
+    }
+    // 서버가 보호자 기기로 보내는 셋은 모두 renotify 를 싣고, 환자 마감 알림만 싣지 않는다
+    for (const kind of Object.values(PUSH_KIND)) {
+      const note = worker.context.pushNotification(JSON.parse(pushPayload(kind, { date: '2026-11-23', time: '18:00', lang: 'ko' })));
+      assert.ok(typeof note.options.tag === 'string', kind);
+      assert.equal('renotify' in note.options, kind !== PUSH_KIND.PATIENT_REMINDER, kind);
+      if (kind !== PUSH_KIND.PATIENT_REMINDER) assert.equal(note.options.renotify, true, kind);
+    }
+  });
+
+  test('형식 밖 sh-back 태그(날짜·시각이 틀림)는 tag 와 renotify 를 싣지 않는다', async () => {
+    const worker = loadWorker();
+    const base = { title: 'SafeHour reminder', body: 'Alert', url: '/today' };
+    for (const tag of [
+      'sh-back',
+      'sh-back-',
+      'sh-back-2026-11-23',
+      'sh-back-2026-11-23-',
+      'sh-back-2026-11-23-1800',
+      'sh-back-2026-11-23-18:0',
+      'sh-back-2026-11-23T18:00',
+      'sh-back-26-11-23-18:00',
+      'sh-back-2026-1-23-18:00',
+      'sh-back-2026-11-23-18:00-x',
+      'sh-back-2026-11-23-18:00:00',
+      'sh-back-device',
+      'sh-back-sh-watch-device',
+      'sh-watch-back-2026-11-23-18:00',
+      'SH-BACK-2026-11-23-18:00',
+      ' sh-back-2026-11-23-18:00',
+      'sh-back-2026-11-23-18:00\n',
+      'sh-back-２０２６-11-23-18:00',
+    ]) {
+      const { shown } = await dispatchPush(worker, { ...base, tag });
+      assert.equal(shown.length, 1, JSON.stringify(tag));
+      const { options } = shown[0];
+      assert.ok(!('tag' in options), `tag ${JSON.stringify(tag)} 를 실었다`);
+      assert.ok(!('renotify' in options), `tag ${JSON.stringify(tag)} 없이 renotify 를 실었다`);
+      assert.equal(shown[0].title, base.title, '본문은 그대로 보인다');
+      assert.deepEqual({ ...options.data }, { url: '/today' });
+    }
+  });
+
+  test('url 이 /today 인 푸시는 누르면 /today 를 연다', async () => {
+    const sent = JSON.parse(pushPayload(PUSH_KIND.PATIENT_REMINDER, { date: '2026-11-23', time: '18:00', lang: 'ko' }));
+    assert.equal(sent.url, '/today');
+
+    // 열린 창이 없으면 /today 를 연다
+    const worker = loadWorker();
+    const { shown } = await dispatchPush(worker, sent);
+    assert.deepEqual({ ...shown[0].options.data }, { url: '/today' });
+    await click(worker, shown[0].options.data);
+    assert.deepEqual(worker.calls.openWindow, [`${ORIGIN}/today`]);
+
+    // 열린 창이 있으면 그 창을 /today 로 옮기고, 이미 /today 면 옮기지 않는다
+    for (const [current, expected] of [
+      ['/g', [`${ORIGIN}/today`]],
+      ['/settings', [`${ORIGIN}/today`]],
+      ['/today', []],
+    ]) {
+      const other = loadWorker();
+      const navigated = [];
+      other.context.self.clients.matchAll = async () => [
+        {
+          url: `${ORIGIN}${current}`,
+          focus: async () => {},
+          navigate: async (url) => {
+            navigated.push(url);
+          },
+        },
+      ];
+      const pushed = await dispatchPush(other, sent);
+      await click(other, pushed.shown[0].options.data);
+      assert.deepEqual(navigated, expected, current);
+      assert.deepEqual(other.calls.openWindow, [], current);
+    }
+  });
+});
+
 describe('준비 확인 메시지', () => {
   function port() {
     const sent = [];
@@ -772,15 +908,15 @@ describe('준비 확인 메시지', () => {
 });
 
 describe('판과 머리 주석', () => {
-  test('SW_VERSION 은 2026-11-16.1 이고 캐시 이름에 새 판이 붙으며 옛 판은 켜질 때 지운다', async () => {
+  test('SW_VERSION 은 2026-11-23.1 이고 캐시 이름에 새 판이 붙으며 옛 판은 켜질 때 지운다', async () => {
     const caches = new FakeCacheStorage();
     for (const name of ['safehour-pages-2026-09-19.1', 'safehour-assets-2026-09-19.1']) await caches.open(name);
     const worker = loadWorker({ caches });
-    assert.equal(vm.runInContext('SW_VERSION', worker.context), '2026-11-16.1');
+    assert.equal(vm.runInContext('SW_VERSION', worker.context), '2026-11-23.1');
     await dispatchLifecycle(worker, 'install');
     await dispatchLifecycle(worker, 'activate');
     const names = (await caches.keys()).sort();
-    assert.deepEqual(names, ['safehour-assets-2026-11-16.1', 'safehour-pages-2026-11-16.1']);
+    assert.deepEqual(names, ['safehour-assets-2026-11-23.1', 'safehour-pages-2026-11-23.1']);
   });
 
   test('머리 주석에 spec 4.18, spec 4.13 이 없다', () => {

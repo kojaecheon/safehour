@@ -1,8 +1,9 @@
 // 브라우저 기본 알림 실행기 (lib/notify/client.js · lib/notify/AGENTS.md)
 //
-// 실행기가 정한 보호자 마감 지남의 tag 방식(sharedWatchTag)이 client.js 를 지나 deliverToDevice 까지 가는지 본다.
+// 실행기가 정한 마감 지남의 tag 방식(보호자 sharedWatchTag, 환자 sharedBackTag)이 client.js 를 지나 deliverToDevice 까지 가는지 본다.
 //   - 환자가 하나면 서버 푸시와 같은 tag 로 내고, 그 tag 가 떠 있으면 내지 않는다.
 //   - 같은 마감의 다른 환자 사본이 있으면 예약 id tag 로 내고 떠 있는지 묻지 않는다.
+//   - 환자 기기: 켜진 환자 마감 알림 기록이면 서버 환자 마감 알림과 같은 sh-back tag 로 내고, 그 tag 가 떠 있으면 내지 않는다.
 // client.js 는 브라우저 전역(window, navigator, Notification)과 기본 저장소(getStore)를 쓴다. 전역은 가짜로 두고,
 // 시계(Date.now)는 고정 epoch 로 바꾼다. node --test 는 파일마다 따로 돌아 다른 테스트 파일에 번지지 않는다.
 
@@ -136,6 +137,69 @@ describe('client.js 가 실행기의 tag 방식을 deliverToDevice 에 넘긴다
     assert.deepEqual(asked, []);
     assert.deepEqual(shown, [banner.id]);
     assert.notEqual(banner.id, tag);
+    assert.deepEqual(fetched, [], '외부 호출이 없다');
+  });
+
+  test('환자 마감 지남: 켜진 환자 마감 알림 기록이면 sharedBackTag 가 넘어가 같은 sh-back tag 가 떠 있을 때 다시 울리지 않는다', async () => {
+    asked.length = 0;
+    shown.length = 0;
+    const store = getStore();
+    // 오늘 20:00 복귀 마감 외출 하나, 켜진 지켜보기와 같은 watchId 의 환자 마감 알림 기록
+    const outing = {
+      id: `${DATE}:P:outing-1`,
+      departAt: '18:00',
+      returnBy: '20:00',
+      returnPlace: 'LODGING',
+      deadlineReason: 'RETURN_TIME',
+      latestDepartureAt: '19:10',
+      slackMin: 10,
+      walkTotalMin: 5,
+      travelTotalMin: 20,
+      plannedReturnAt: '19:40',
+      stops: [],
+    };
+    const dayPlan = {
+      date: DATE,
+      coverage: 'RESTRICTED',
+      dayState: 'TOGETHER',
+      reasons: [],
+      window: { start: '09:00', end: '21:00' },
+      lodgingId: 'l1',
+      transportMode: 'TAXI',
+      effective: {},
+      blocks: [],
+      outings: [outing],
+      guardianOutings: [],
+      mealSlots: [],
+      excluded: [],
+      warnings: [],
+      returnNow: false,
+    };
+    assert.equal(store.writeTripPlan({ engineVersion: 't', generatedAt: iso('05:00'), lang: 'ko', days: { [DATE]: dayPlan } }).ok, true);
+    const watch = {
+      watchId: W_A,
+      writeToken: 'T'.repeat(43),
+      expiresOn: '2026-09-25',
+      lastUploaded: {},
+      uploadPending: false,
+      backQueue: [],
+      confirmed: [],
+      state: 'ON',
+    };
+    assert.equal(store.writeGuardianWatch(watch).ok, true);
+    const patient = { watchId: W_A, lang: 'ko', endpointHash: 'h'.repeat(43), vapidKey: `B${'A'.repeat(86)}`, pendingOff: false };
+    assert.equal(store.writePatientPush(patient).ok, true);
+    const tag = `sh-back-${DATE}-20:00`;
+    // 마감 시각에 온 서버 환자 마감 알림이 알림 칸에 떠 있다
+    displayed.add(tag);
+    clock = kst('20:15');
+    const notifier = getNotifier();
+    notifier.start();
+    await settle();
+    notifier.stop();
+    assert.equal(notifier.getBanner()?.kind, 'RETURN_PASSED');
+    assert.deepEqual(asked, [tag]);
+    assert.deepEqual(shown, []);
     assert.deepEqual(fetched, [], '외부 호출이 없다');
   });
 });
