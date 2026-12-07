@@ -161,8 +161,8 @@ function reserveCallSlot(operationKey, day) {
  * 번호와 호출 시각이 남으면 같은 위치 이력이 된다(원격 브랜치 feat/AX-008-decision-log 의
  * 7f3fa4a 가 지적했고 main 에 들어가지 않았던 것을 2026-12-07 반영).
  *
- * 가리는 것은 요청 파라미터뿐이다. 캐시 본문의 응답(payload)은 그대로 남는다
- * (docs/security.md '기록', docs/tracking/findings.md 21).
+ * 가리는 것은 요청 파라미터뿐이다. 캐시 본문의 응답(payload)은 거리 값만 빼고 남는다
+ * (아래 withoutDistance, docs/security.md '기록', docs/tracking/findings.md 21).
  */
 const LOCATION_PARAM_KEYS = new Set(["mapX", "mapY", "contentId"]);
 
@@ -243,11 +243,78 @@ function readFreshCache(cacheFile, ttlMs) {
     // mtimeMs 는 소수점 밀리초라 방금 쓴 파일도 Date.now() 보다 미세하게 클 수 있다.
     // 음수 age 는 "방금 씀"으로 보고 0 으로 클램프한다.
     const ageMs = Math.max(0, Date.now() - stat.mtimeMs);
-    if (ageMs >= ttlMs) return null;
+    if (ageMs >= ttlMs) {
+      // 수명이 지난 파일은 읽는 자리에서 지운다. 다시 받기가 실패해도 예전 응답이 남지 않는다.
+      // 더 짧은 수명으로 읽는 호출이 기본 수명 안의 파일을 지우지 않게 둘 중 긴 쪽을 넘었을 때만 지운다.
+      if (ageMs >= Math.max(ttlMs, DEFAULT_CACHE_TTL_MS)) removeCacheFile(cacheFile);
+      return null;
+    }
     return JSON.parse(fs.readFileSync(cacheFile, "utf8"));
   } catch {
     return null;
   }
+}
+
+function removeCacheFile(file) {
+  try {
+    fs.unlinkSync(file);
+  } catch {
+    // 다른 요청이 먼저 지웠을 수 있다. 다음 정리 때 다시 본다
+  }
+}
+
+/**
+ * 캐시 폴더에서 기본 수명(15분)이 지난 파일을 지운다(docs/tracking/findings.md 21).
+ *
+ * 위치기반 목록의 응답 본문은 기준점에서 가까운 순의 장소 목록이라, 파일이 남아 있는 동안은
+ * 기준점 둘레가 드러난다. 사용자마다 기준점이 달라 같은 요청이 다시 오지 않는 경우가 많으므로
+ * 읽는 자리의 삭제만으로는 지난 파일이 남는다. 그래서 캐시를 쓸 때마다 폴더 전체를 본다.
+ * 기본 수명보다 오래된 파일은 다시 쓰이지 않으므로 지워도 동작이 바뀌지 않는다. 지금은 기본 수명보다 길게
+ * 읽는 호출(`cacheTtlMs`)이 없다. 생기면 이 정리 기준도 함께 늘린다.
+ * 정리는 캐시를 쓸 때만 돈다. 그 인스턴스에서 다음 캐시 쓰기가 없으면 수명이 지난 파일도 그때까지 남는다.
+ * 정리 실패는 무시한다(일정 생성을 막지 않는다).
+ */
+function purgeExpiredCacheFiles(dir) {
+  let names;
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return;
+  }
+  const cutoff = Date.now() - DEFAULT_CACHE_TTL_MS;
+  for (const name of names) {
+    if (!name.endsWith(".json")) continue;
+    const file = path.join(dir, name);
+    try {
+      if (fs.statSync(file).mtimeMs <= cutoff) removeCacheFile(file);
+    } catch {
+      // 방금 지워졌거나 읽을 수 없는 파일은 건너뛴다
+    }
+  }
+}
+
+/**
+ * 캐시에 쓸 응답 본문에서 기준점과의 거리 값(`dist`)을 뺀다(docs/tracking/findings.md 21).
+ *
+ * 위치기반 목록 항목의 거리 값이 남으면 여러 장소의 좌표와 거리로 기준점을 거의 정확히 되짚을 수
+ * 있다. 앱은 이 값을 읽지 않는다(거리는 좌표로 직접 잰다). 호출한 쪽이 받는 응답은 바꾸지 않는다.
+ */
+function withoutDistance(payload) {
+  const item = payload?.response?.body?.items?.item;
+  if (!item) return payload;
+  const strip = (entry) => {
+    if (!entry || typeof entry !== "object" || !("dist" in entry)) return entry;
+    const { dist: _dist, ...rest } = entry;
+    return rest;
+  };
+  const items = Array.isArray(item) ? item.map(strip) : strip(item);
+  return {
+    ...payload,
+    response: {
+      ...payload.response,
+      body: { ...payload.response.body, items: { ...payload.response.body.items, item: items } },
+    },
+  };
 }
 
 export function tourApiResponseHeader(payload) {
@@ -423,10 +490,12 @@ export async function callTourApi({
 
   if (useCache) {
     // 본문의 요청 파라미터에 기준점 좌표와 장소 번호를 남기지 않는다(서버는 체류 정보를
-    // 저장하지 않는다, spec §4.19). 응답 본문(payload)은 재사용이 캐시의 목적이라 그대로 두며,
-    // 거기에 기준점 둘레 장소의 좌표가 남는 것은 docs/tracking/findings.md 21 이다.
-    const stored = { ...result, parameters: redactParameters(parameters) };
+    // 저장하지 않는다, spec §4.19). 응답 본문(payload)은 재사용이 캐시의 목적이라 남기되 거리 값은
+    // 빼고, 기본 수명이 지난 파일은 지운다. 수명 동안(정리가 늦으면 다음 캐시 쓰기까지) 기준점 둘레
+    // 장소 목록이 남는 것은 docs/tracking/findings.md 21 에 남은 한계로 적었다.
+    const stored = { ...result, parameters: redactParameters(parameters), payload: withoutDistance(payload) };
     fs.writeFileSync(cacheFile, `${JSON.stringify(stored, null, 2)}\n`, "utf8");
+    purgeExpiredCacheFiles(TOUR_API_PATHS.cache);
   }
 
   return result;

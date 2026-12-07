@@ -66,7 +66,11 @@ function readServerOffset() {
 
 function writeServerOffset(ms) {
   fs.mkdirSync(path.dirname(CLOCK_OFFSET_FILE), { recursive: true });
-  fs.writeFileSync(CLOCK_OFFSET_FILE, String(Math.round(ms)), 'utf8');
+  // 임시 파일에 쓴 뒤 이름을 바꿔 한 번에 갈아 끼운다. 바로 쓰면 파일이 잠깐 비는 사이 shim 이 이동량 0 으로 읽어,
+  // 옮긴 시계보다 앞선 지금으로 시드 캐시를 수명이 지났다고 보고 지울 수 있다(src/tour-api/client.js readFreshCache).
+  const tmp = `${CLOCK_OFFSET_FILE}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, String(Math.round(ms)), 'utf8');
+  fs.renameSync(tmp, CLOCK_OFFSET_FILE);
 }
 
 /** 서버가 옮긴 시계로 TourAPI 캐시(수명 15분)를 낡았다고 보지 않게 시드 파일 시각을 옮긴 지금으로 맞춘다 */

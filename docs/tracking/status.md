@@ -13,13 +13,13 @@
 
 | 명령 | 결과 |
 | --- | --- |
-| `npm run lint` | 통과: 오류 0, 경고 0 (2026-12-07, 관광공사 호출 기록·캐시의 장소 번호 가리기까지) |
-| `npm test` | 통과: 3,083건 전부, `TZ=America/New_York` 에서도 같음 (2026-12-07, 관광공사 호출 기록·캐시의 장소 번호 가리기까지. next 16.4.6) |
+| `npm run lint` | 통과: 오류 0, 경고 0 (2026-12-07, 관광공사 응답 캐시의 거리 값 빼기·지난 파일 정리까지) |
+| `npm test` | 통과: 3,087건 전부, `TZ=America/New_York` 에서도 같음 (2026-12-07, 관광공사 응답 캐시의 거리 값 빼기·지난 파일 정리까지. next 16.4.6) |
 | `npm run build` | 통과 (2026-12-07, next 16.4.6) |
-| `npm run e2e` | 통과: 304건 전부, 건너뜀 0 (2026-12-07, 관광공사 호출 기록·캐시의 장소 번호 가리기까지. next 16.4.6. 서버 알림 화면 테스트는 스위치가 꺼진 서버 앞에서 `/api/push/config`·`/api/watch*`를 가짜 응답으로, 브라우저 푸시는 `stubPushApi` 대역으로 대신한다. 푸시 수신 시험 하나는 새 헤드리스 크롬을 따로 띄운다) |
+| `npm run e2e` | 통과: 304건 전부, 건너뜀 0 (2026-12-07, 관광공사 응답 캐시의 거리 값 빼기·지난 파일 정리까지. next 16.4.6. 서버 알림 화면 테스트는 스위치가 꺼진 서버 앞에서 `/api/push/config`·`/api/watch*`를 가짜 응답으로, 브라우저 푸시는 `stubPushApi` 대역으로 대신한다. 푸시 수신 시험 하나는 새 헤드리스 크롬을 따로 띄운다) |
 | `npm run audit` | 통과: 취약점 0건(2026-12-05, next·eslint-config-next 16.4.6 으로 올린 뒤. 처음 통과는 2026-11-02 next 16.4.3·sharp 0.35.5·source-map-js 1.2.2) |
 | 실행 확인 | 빌드 결과를 띄워 상태 확인 경로 200, 시작 화면 200, 로그인 없는 판정 요청 401을 확인 |
-| 운영 배포 확인 | `npm run verify:deploy -- https://safehour.vercel.app` 13건 통과 (2026-11-12 23:00 KST, `main` ba11dc9: 일정 API 200, 엔진 2.0.0, 후보 100). 같은 날 뒤의 병합(#38~#40, 주석만)은 `--skip-plan`으로 11건 통과. 2026-12-04 PR #52(결정 21) 병합 뒤 `--skip-plan` 11건 통과, `sw.js` 판 `2026-11-23.1`, `/api/push/config` `enabled:false`, `POST /api/watch/remind` 503 `SAFEHOUR_SERVER_PUSH_OFF`. 2026-12-05 PR #54(next 16.4.6) 병합 뒤 13건 통과(`main` 042733e: 일정 API 200, 엔진 2.0.0, 후보 99) |
+| 운영 배포 확인 | `npm run verify:deploy -- https://safehour.vercel.app` 13건 통과 (2026-11-12 23:00 KST, `main` ba11dc9: 일정 API 200, 엔진 2.0.0, 후보 100). 같은 날 뒤의 병합(#38~#40, 주석만)은 `--skip-plan`으로 11건 통과. 2026-12-04 PR #52(결정 21) 병합 뒤 `--skip-plan` 11건 통과, `sw.js` 판 `2026-11-23.1`, `/api/push/config` `enabled:false`, `POST /api/watch/remind` 503 `SAFEHOUR_SERVER_PUSH_OFF`. 2026-12-05 PR #54(next 16.4.6) 병합 뒤 13건 통과(`main` 042733e: 일정 API 200, 엔진 2.0.0, 후보 99). 2026-12-07 PR #55(장소 번호 가리기) 병합 뒤 13건 통과(`main` cd5704f, 후보 99) |
 
 ## 만들어졌고 테스트가 있는 것
 
