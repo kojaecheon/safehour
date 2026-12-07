@@ -148,14 +148,28 @@ function reserveCallSlot(operationKey, day) {
 }
 
 /**
- * 호출 파라미터에서 좌표를 지운다.
+ * 호출 파라미터에서 위치로 되돌릴 수 있는 값을 지운다.
  *
  * 위치기반 조회는 mapX/mapY 로 사용자가 선택한 기준점을 넘긴다. 그대로 로그에
  * 쌓으면 "언제 어느 좌표를 조회했는지"가 시계열로 남아 D07-POL002 가 금지한
  * 위치 이력이 된다. 심사 증빙(API 활용표)에 필요한 것은 operation·횟수·성공
  * 여부이지 좌표가 아니므로, 값만 가리고 키는 남겨 가려졌다는 사실을 보인다.
+ *
+ * contentId 도 같이 가린다. 장소 상세 조회(detailCommon2·detailIntro2·detailImage2, 무장애
+ * detailWithTour2)는 좌표를 넘기지 않지만, 장소 번호는 공개 식별자라 그것만으로 그 장소의
+ * 좌표를 다시 찾을 수 있고, 그 장소는 숙소·병원 기준점 둘레의 후보다. 좌표를 가려도 장소
+ * 번호와 호출 시각이 남으면 같은 위치 이력이 된다(원격 브랜치 feat/AX-008-decision-log 의
+ * 7f3fa4a 가 지적했고 main 에 들어가지 않았던 것을 2026-12-07 반영).
+ *
+ * 가리는 것은 요청 파라미터뿐이다. 캐시 본문의 응답(payload)은 그대로 남는다
+ * (docs/security.md '기록', docs/tracking/findings.md 21).
  */
-const LOCATION_PARAM_KEYS = new Set(["mapX", "mapY"]);
+const LOCATION_PARAM_KEYS = new Set(["mapX", "mapY", "contentId"]);
+
+/** 호출 기록·캐시 본문에 쓰는 파라미터. 시드 스크립트가 같은 규칙을 쓰도록 공개한다 */
+export function redactTourApiParameters(parameters) {
+  return redactParameters(parameters);
+}
 
 function redactParameters(parameters) {
   if (!parameters || typeof parameters !== "object") return parameters;
@@ -300,6 +314,8 @@ export async function callTourApi({
     if (cached) {
       return {
         ...cached,
+        // 파일에는 가린 파라미터가 있다. 호출한 쪽에는 캐시를 거치지 않은 결과와 같게 원래 값을 돌려준다.
+        parameters,
         meta: { ...cached.meta, fromCache: true },
       };
     }
@@ -406,8 +422,9 @@ export async function callTourApi({
   };
 
   if (useCache) {
-    // 파일명은 요청 해시라 좌표를 되돌릴 수 없다. 본문에도 기준점 좌표를 남기지 않는다
-    // (서버는 체류 정보를 저장하지 않는다 — spec §4.19).
+    // 본문의 요청 파라미터에 기준점 좌표와 장소 번호를 남기지 않는다(서버는 체류 정보를
+    // 저장하지 않는다, spec §4.19). 응답 본문(payload)은 재사용이 캐시의 목적이라 그대로 두며,
+    // 거기에 기준점 둘레 장소의 좌표가 남는 것은 docs/tracking/findings.md 21 이다.
     const stored = { ...result, parameters: redactParameters(parameters) };
     fs.writeFileSync(cacheFile, `${JSON.stringify(stored, null, 2)}\n`, "utf8");
   }
