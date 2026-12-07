@@ -69,3 +69,39 @@ test('캐시 파일 본문에 기준점 좌표가 없고, 같은 요청은 캐�
   assert.equal(calls, 0);
   assert.equal(second.meta.fromCache, true);
 });
+
+test('장소 상세 캐시 본문의 요청 파라미터에 장소 번호가 없고, 같은 요청은 캐시에서 다시 읽힌다', async () => {
+  const before = new Set(fs.readdirSync(TOUR_API_PATHS.cache));
+  const parameters = { contentId: '8765432', numOfRows: '20', pageNo: '1' };
+  const first = await callTourApi({
+    serviceName: 'korean',
+    operation: 'detailCommon2',
+    parameters,
+    fetchImpl: okFetch(),
+  });
+  assert.equal(first.meta.fromCache, false);
+  // 호출한 쪽이 받는 결과에는 원래 파라미터가 그대로 있다(가리는 것은 파일에 쓰는 본문뿐)
+  assert.equal(first.parameters.contentId, '8765432');
+
+  const added = fs.readdirSync(TOUR_API_PATHS.cache).filter((f) => f.endsWith('.json') && !before.has(f));
+  assert.equal(added.length, 1);
+  const stored = JSON.parse(fs.readFileSync(path.join(TOUR_API_PATHS.cache, added[0]), 'utf8'));
+  // 가리는 것은 요청 파라미터뿐이다. 응답 본문(payload)은 그대로 남는다(docs/tracking/findings.md 21).
+  assert.equal(JSON.stringify(stored.parameters).includes('8765432'), false, '장소 번호가 캐시 본문의 요청 파라미터에 남았다');
+  assert.equal(stored.parameters.contentId, 'REDACTED');
+
+  let calls = 0;
+  const second = await callTourApi({
+    serviceName: 'korean',
+    operation: 'detailCommon2',
+    parameters,
+    fetchImpl: async () => {
+      calls += 1;
+      throw new Error('캐시에서 읽혀야 한다');
+    },
+  });
+  assert.equal(calls, 0);
+  assert.equal(second.meta.fromCache, true);
+  // 캐시에서 읽어도 호출한 쪽은 원래 파라미터를 받는다(파일의 가린 값이 새어 나오지 않는다)
+  assert.equal(second.parameters.contentId, '8765432');
+});

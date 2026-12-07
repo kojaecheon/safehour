@@ -398,6 +398,27 @@ describe('로그 안전성 (AGENTS.md 불변조건)', () => {
     assert.equal(entry.parameters.radius, '3000', '좌표가 아닌 파라미터까지 지워졌다');
   });
 
+  test('장소 번호(contentId)가 호출 기록에 남지 않는다', async () => {
+    const { impl } = countingFetch();
+    // 장소 상세 조회가 넘기는 형태. 장소 번호는 공개 식별자라 그것만으로 그 장소의 좌표를
+    // 다시 찾을 수 있고, 그 장소는 기준점 둘레의 후보다. 호출 시각과 함께 남으면 위치 이력이 된다.
+    await callTourApi({
+      serviceName: 'korean',
+      operation: 'detailCommon2',
+      parameters: { ...uniqueParams(54), contentId: '9876543' },
+      useCache: false,
+      fetchImpl: impl,
+    });
+
+    const raw = fs.readFileSync(logFile(), 'utf8');
+    assert.equal(raw.includes('9876543'), false, '장소 번호가 호출 기록에 남았다');
+
+    const entry = readLogEntries().at(-1);
+    assert.equal(entry.operation, 'detailCommon2');
+    assert.equal(entry.parameters.contentId, 'REDACTED', '장소 번호가 가려졌다는 사실이 보이지 않는다');
+    assert.equal(entry.parameters.numOfRows, '10', '위치와 무관한 파라미터까지 지워졌다');
+  });
+
   test('로그 쓰기가 실패해도 호출 결과는 정상 반환된다', async () => {
     const { impl } = countingFetch();
     const original = fs.appendFileSync;

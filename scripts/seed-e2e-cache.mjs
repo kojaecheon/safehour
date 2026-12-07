@@ -26,7 +26,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { searchDemoAddresses } from '../src/adapters/demoAddresses.js';
 import { DEFAULTS } from '../src/stay/defaults.js';
-import { tourApiCachePath } from '../src/tour-api/client.js';
+import { redactTourApiParameters, tourApiCachePath } from '../src/tour-api/client.js';
 import { TOUR_API_PATHS } from '../src/tour-api/config.js';
 
 /** 일정 API 의 후보 조회 반경 — lib/server/itinerary-service.js CANDIDATE_RADIUS_M 과 같다 */
@@ -250,12 +250,10 @@ function tourBody(items) {
   };
 }
 
-/** client.js 가 쓰는 모양 그대로 — 파일 본문에는 좌표 매개변수를 가린다(client.js redactParameters 와 같다) */
+/** client.js 가 쓰는 모양 그대로. 파일 본문의 요청 파라미터는 client.js 와 같은 함수로 가린다 */
 function writeCache(serviceName, operation, parameters, items) {
   const file = tourApiCachePath(serviceName, operation, parameters);
-  const redacted = Object.fromEntries(
-    Object.entries(parameters).map(([key, value]) => [key, key === 'mapX' || key === 'mapY' ? 'REDACTED' : value]),
-  );
+  const redacted = redactTourApiParameters(parameters);
   const payload = {
     serviceName,
     operation,
