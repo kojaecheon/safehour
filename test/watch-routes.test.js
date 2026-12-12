@@ -483,6 +483,46 @@ describe('환자와 보호자 흐름', () => {
     );
   });
 
+  test('마감 올리기·하루 1회 예약: 실패한 발행의 자리를 돌려주다 저장소가 실패하면 503 이고, 돌아오면 다시 올려 건다', async () => {
+    const { ctx, h } = setup();
+    await expectStatus(await h.register(call('POST', '/api/watch', registerBody(), { cookie: cookieFor(ctx, 'patient-1') })), 200);
+    const days = [{ date: TODAY, deadlines: ['14:30'] }];
+    const UNAVAILABLE = { ok: false, errorCode: 'SAFEHOUR_SERVER_PUSH_UNAVAILABLE', message: '서버 알림을 잠시 쓸 수 없습니다.' };
+    // 예약 업체가 실패하고, 횟수 제한 되돌리기(DECR) 배치만 저장소에서 실패한다
+    ctx.scheduler.fail = true;
+    const inner = ctx.kv;
+    ctx.kv = {
+      async exec(batch) {
+        if (batch.some((c) => c[0] === 'DECR')) throw new KvError('KV_UNAVAILABLE');
+        return inner.exec(batch);
+      },
+    };
+    const lines = captureLogs();
+    // 다른 저장소 장애와 같은 503 이다. 클라이언트는 실패한 업로드로 보고 다시 올린다
+    assert.deepEqual(await expectStatus(await h.deadlines(call('PUT', '/api/watch/deadlines', deadlinesBody(days))), 503), UNAVAILABLE);
+    assert.deepEqual(
+      await expectStatus(await h.cronArm(call('GET', '/api/cron/watch-arm', undefined, { headers: BEARER })), 503),
+      UNAVAILABLE,
+    );
+    assert.deepEqual(
+      logsOf(lines()).map((l) => [l.route, l.errorCode]),
+      [
+        ['watch.deadlines', 'SAFEHOUR_SERVER_PUSH_UNAVAILABLE'],
+        ['watch.cron', 'SAFEHOUR_SERVER_PUSH_UNAVAILABLE'],
+      ],
+    );
+    assert.deepEqual((await readDay({ ...ctx, kv: inner }, WATCH_KEY, TODAY)).armed, {});
+    // 저장소와 예약 업체가 돌아오면 같은 전체를 다시 올려 건다
+    ctx.kv = inner;
+    ctx.scheduler.fail = false;
+    assert.deepEqual(await expectStatus(await h.deadlines(call('PUT', '/api/watch/deadlines', deadlinesBody(days))), 200), {
+      ok: true,
+      expiresOn: EXPIRES_ON,
+      armFailed: 0,
+    });
+    assert.deepEqual(Object.keys((await readDay(ctx, WATCH_KEY, TODAY)).armed), ['14:30']);
+  });
+
   test('DELETE /api/watch { all: true }: 그 계정의 지켜보기만 지운다', async () => {
     const { ctx, h } = setup();
     const patient = cookieFor(ctx, 'patient-1');

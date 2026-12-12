@@ -622,7 +622,7 @@ async function dailyCount(ctx, bucket, watchKey) {
   return value;
 }
 
-// 최종 검토(2026-11-15)에서 성공한 발행만 세게 바꿨다. 한도에 닿으면 엿보기만 하므로 계수기는 120 에서 멈춘다(예전에는 121)
+// 최종 검토(2026-11-15)에서 성공한 발행만 세게 바꿨다. 한도를 넘겨 센 것은 바로 되돌리므로 계수기는 120 에서 멈춘다(예전에는 121)
 test('armPending: 지켜보기마다 하루 120건까지 발행하고, 넘으면 이번 호출의 남은 마감을 모두 실패로 센다(검토 I2)', async () => {
   const ctx = testCtx();
   const { watchKey } = await seed(ctx, { deadlines: ['14:30', '15:00', '16:00'] });
@@ -634,7 +634,7 @@ test('armPending: 지켜보기마다 하루 120건까지 발행하고, 넘으면
     ctx.scheduler.calls.map((c) => `${c.body.d} ${c.body.t}`),
     [`${TODAY} 14:30`],
   );
-  // 막힌 뒤로는 계수기를 더 올리지 않는다(120 에서 멈춘다). 한도에 막힌 것은 실패한 발행이 아니라 armFail 에도 세지 않는다
+  // 막힌 뒤로는 계수기가 120 그대로다(넘겨 센 것은 되돌린다). 한도에 막힌 것은 실패한 발행이 아니라 armFail 에도 세지 않는다
   assert.equal(await dailyCount(ctx, 'arm', watchKey), '120');
   assert.equal(await dailyCount(ctx, 'armFail', watchKey), null);
   // 다음 호출도 발행하지 않는다
@@ -681,6 +681,187 @@ test('armPending: 실패가 하루 40건(armFail)을 넘으면 이번 호출에�
   ctx.scheduler.fail = false;
   assert.deepEqual(await armPending(ctx, watchKey, [TODAY, TOMORROW]), { armed: 4, failed: 0 });
   assert.equal(await dailyCount(ctx, 'arm', watchKey), '4');
+});
+
+// ---- 예약 발행 한도: 먼저 세고 실패하면 되돌린다 ----
+
+/** 그 시각이 든 하루 창(UTC)의 계수기 키 */
+const dailyCounterKey = (ctx, bucket, watchKey, ms = ctx.now()) =>
+  ctx.keys.rate(rateKeyOf({ bucket, subject: watchKey }, SECRET), Math.floor(ms / 86_400_000));
+
+/** 발행을 조금 늦추는 예약 업체로 바꾼다. 동시에 부른 호출들이 발행이 끝나기 전에 한도를 보게 된다 */
+function slowPublish(ctx, ms = 5) {
+  const inner = ctx.scheduler.schedule;
+  ctx.scheduler.schedule = async (args) => {
+    await new Promise((resolve) => {
+      setTimeout(resolve, ms);
+    });
+    return inner(args);
+  };
+}
+
+/** 오늘부터 닷새에 마감을 하나씩 둔 지켜보기. 날짜마다 따로 부르면 호출 하나가 마감 하나를 건다 */
+async function seedFiveDays(ctx) {
+  const dates = [TODAY, TOMORROW, '2026-11-22', '2026-11-23', '2026-11-24'];
+  const { watchKey } = await seed(ctx, { deadlines: null });
+  await replaceDays(
+    ctx,
+    watchKey,
+    dates.map((date) => ({ date, deadlines: ['14:30'] })),
+  );
+  return { watchKey, dates };
+}
+
+test('armPending: 동시에 걸어도 예약 업체가 받은 발행은 하루 120건을 넘지 않는다', async () => {
+  const ctx = testCtx();
+  const { watchKey, dates } = await seedFiveDays(ctx);
+  for (let i = 0; i < 119; i += 1) await countRate(ctx, 'arm', watchKey);
+  slowPublish(ctx);
+  // 남은 자리는 하나다. 서로 다른 날짜를 거는 호출 다섯이 함께 들어온다
+  const results = await Promise.all(dates.map((date) => armPending(ctx, watchKey, [date])));
+  assert.equal(ctx.scheduler.calls.length, 1);
+  assert.equal(
+    results.reduce((sum, r) => sum + r.armed, 0),
+    1,
+  );
+  // 자리를 못 잡은 호출은 시도하지 않고 failed 로 센다
+  for (const r of results) assert.equal(r.armed + r.failed, 1);
+  // 넘겨 센 것은 모두 되돌려 계수기는 한도 값 그대로다
+  assert.equal(await dailyCount(ctx, 'arm', watchKey), '120');
+  assert.equal(await dailyCount(ctx, 'armFail', watchKey), null);
+  let armedDays = 0;
+  for (const date of dates) armedDays += Object.keys((await readDay(ctx, watchKey, date)).armed).length;
+  assert.equal(armedDays, 1);
+});
+
+test('armPending: 동시 호출 가운데 자리를 잡은 발행이 실패하면 자리가 돌아와 다음 호출이 건다', async () => {
+  const ctx = testCtx();
+  const { watchKey, dates } = await seedFiveDays(ctx);
+  for (let i = 0; i < 119; i += 1) await countRate(ctx, 'arm', watchKey);
+  slowPublish(ctx);
+  ctx.scheduler.fail = true;
+  const results = await Promise.all(dates.map((date) => armPending(ctx, watchKey, [date])));
+  // 자리를 잡은 호출 하나만 발행을 시도했고 실패했다. 나머지는 자리를 못 잡아 시도하지 않았다
+  assert.equal(ctx.scheduler.calls.length, 1);
+  for (const r of results) assert.deepEqual(r, { armed: 0, failed: 1 });
+  assert.equal(await dailyCount(ctx, 'arm', watchKey), '119');
+  assert.equal(await dailyCount(ctx, 'armFail', watchKey), '1');
+  // 예약 업체가 돌아오면 다음 호출이 남은 자리 하나를 쓴다
+  ctx.scheduler.fail = false;
+  assert.deepEqual(await armPending(ctx, watchKey, dates), { armed: 1, failed: 4 });
+  assert.equal(await dailyCount(ctx, 'arm', watchKey), '120');
+});
+
+test('armPending: 발행하는 동안 자리를 잡아 두고, 실패한 발행은 자리를 돌려준다', async () => {
+  const ctx = testCtx();
+  const { watchKey } = await seed(ctx, { deadlines: ['14:30', '18:00'] });
+  for (let i = 0; i < 5; i += 1) await countRate(ctx, 'arm', watchKey);
+  const during = [];
+  const inner = ctx.scheduler.schedule;
+  ctx.scheduler.schedule = async (args) => {
+    during.push(await dailyCount(ctx, 'arm', watchKey));
+    return inner(args);
+  };
+  ctx.scheduler.fail = true;
+  assert.deepEqual(await armPending(ctx, watchKey, [TODAY]), { armed: 0, failed: 2 });
+  // 발행 전에 먼저 세어 발행 중에는 하나 늘어 있고, 실패하면 발행 전 값으로 돌아온다
+  assert.deepEqual(during, ['6', '6']);
+  assert.equal(await dailyCount(ctx, 'arm', watchKey), '5');
+  assert.equal(await dailyCount(ctx, 'armFail', watchKey), '2');
+  // 성공한 발행은 잡은 자리를 그대로 둔다(따로 한 번 더 세지 않는다)
+  ctx.scheduler.fail = false;
+  during.length = 0;
+  assert.deepEqual(await armPending(ctx, watchKey, [TODAY]), { armed: 2, failed: 0 });
+  assert.deepEqual(during, ['6', '7']);
+  assert.equal(await dailyCount(ctx, 'arm', watchKey), '7');
+
+  // 한 번도 걸지 못한 지켜보기는 계수기가 0 으로 남고, 그 키에도 만료(창 길이 + 60초)가 걸려 있다
+  const fresh = testCtx();
+  const f = await seed(fresh);
+  const key = dailyCounterKey(fresh, 'arm', f.watchKey);
+  fresh.scheduler.fail = true;
+  assert.deepEqual(await armPending(fresh, f.watchKey, [TODAY]), { armed: 0, failed: 1 });
+  assert.deepEqual(await fresh.kv.exec([['GET', key]]), ['0']);
+  fresh.clock.advanceMin(24 * 60);
+  assert.deepEqual(await fresh.kv.exec([['GET', key]]), ['0']);
+  fresh.clock.advanceMin(1);
+  assert.deepEqual(await fresh.kv.exec([['GET', key]]), [null]);
+});
+
+test('armPending: 발행하는 사이 창이 바뀌어도 자리를 잡은 창의 계수기만 움직이고, 새 창의 계수기는 생기지 않는다', async () => {
+  /** 23:59:59Z(하루 창의 마지막 1초)에 자리를 잡고, 발행하는 사이 시계가 다음 날 00:00:02Z 로 넘어간다 */
+  async function acrossMidnight(ok) {
+    const ctx = testCtx({ at: '2026-11-20T23:59:59Z' }); // 11-21 08:59:59 KST
+    const { watchKey } = await seed(ctx, { date: TOMORROW, deadlines: ['14:30'] });
+    for (let i = 0; i < 7; i += 1) await countRate(ctx, 'arm', watchKey);
+    const oldKey = dailyCounterKey(ctx, 'arm', watchKey);
+    const newKey = dailyCounterKey(ctx, 'arm', watchKey, Date.parse('2026-11-21T00:00:02Z'));
+    assert.notEqual(oldKey, newKey);
+    const inner = ctx.scheduler.schedule;
+    let during = null;
+    ctx.scheduler.schedule = async (args) => {
+      during = await ctx.kv.exec([['GET', oldKey], ['GET', newKey]]);
+      ctx.clock.set('2026-11-21T00:00:02Z');
+      return ok ? inner(args) : { ok: false };
+    };
+    const result = await armPending(ctx, watchKey, [TOMORROW]);
+    const after = await ctx.kv.exec([['GET', oldKey], ['GET', newKey]]);
+    return { ctx, watchKey, result, during, after };
+  }
+
+  // 실패: 옛 창의 계수기가 발행 전 값으로 돌아가고, 새 창에 -1 짜리 계수기가 생기지 않는다
+  const failed = await acrossMidnight(false);
+  assert.deepEqual(failed.result, { armed: 0, failed: 1 });
+  assert.deepEqual(failed.during, ['8', null]);
+  assert.deepEqual(failed.after, ['7', null]);
+  // 실패는 지금 창의 armFail 에 센다(실패 한도 처리는 그대로다)
+  assert.equal(await dailyCount(failed.ctx, 'armFail', failed.watchKey), '1');
+  // 새 창의 첫 발행은 1 부터 센다
+  failed.ctx.scheduler.schedule = async () => ({ ok: true, messageId: 'm-next' });
+  assert.deepEqual(await armPending(failed.ctx, failed.watchKey, [TOMORROW]), { armed: 1, failed: 0 });
+  assert.equal(await dailyCount(failed.ctx, 'arm', failed.watchKey), '1');
+
+  // 성공: 자리는 잡은 창에 남고 새 창에는 세지 않는다
+  const sent = await acrossMidnight(true);
+  assert.deepEqual(sent.result, { armed: 1, failed: 0 });
+  assert.deepEqual(sent.after, ['8', null]);
+});
+
+test('armPending: 자리를 돌려주다 저장소가 실패하면 KvError 를 던지고, 그 자리 1건은 그날 창에 남는다', async () => {
+  const isUnavailable = (err) => err instanceof KvError && err.code === 'KV_UNAVAILABLE';
+  const ctx = testCtx();
+  const { watchKey } = await seed(ctx, { deadlines: ['14:30', '18:00'] });
+  const inner = ctx.kv;
+  ctx.scheduler.fail = true;
+  failKvWhen(ctx, (batch) => hasCommand(batch, 'DECR'));
+  // 다른 저장소 장애와 같이 그대로 던진다(마감 올리기와 하루 1회 예약은 처리기가 503 으로 바꾼다). 남은 마감은 시도하지 않는다
+  await assert.rejects(armPending(ctx, watchKey, [TODAY]), isUnavailable);
+  assert.equal(ctx.scheduler.calls.length, 1);
+  // 하루 1회 예약도 그대로 던진다
+  await assert.rejects(armIndexedDates(ctx, [TODAY]), isUnavailable);
+  assert.equal(ctx.scheduler.calls.length, 2);
+  ctx.kv = inner;
+  // 돌려주지 못한 자리가 호출마다 1건씩 남았다. 실패 계수(armFail)와 걸림 표시는 쓰지 않았다
+  assert.equal(await dailyCount(ctx, 'arm', watchKey), '2');
+  assert.equal(await dailyCount(ctx, 'armFail', watchKey), null);
+  assert.deepEqual((await readDay(ctx, watchKey, TODAY)).armed, {});
+  // 저장소와 예약 업체가 돌아오면 다음 호출이 건다. 남은 자리만큼 그날 덜 걸 뿐이다
+  ctx.scheduler.fail = false;
+  assert.deepEqual(await armPending(ctx, watchKey, [TODAY]), { armed: 2, failed: 0 });
+  assert.equal(await dailyCount(ctx, 'arm', watchKey), '4');
+
+  // 한도를 넘겨 센 것을 되돌리다 실패해도 던진다. 계수기는 한도를 넘은 값으로 남고 그 창은 막힌 채다(더 걸지 않는 방향)
+  const over = testCtx();
+  const o = await seed(over);
+  for (let i = 0; i < 120; i += 1) await countRate(over, 'arm', o.watchKey);
+  const overInner = over.kv;
+  failKvWhen(over, (batch) => hasCommand(batch, 'DECR'));
+  await assert.rejects(armPending(over, o.watchKey, [TODAY]), isUnavailable);
+  over.kv = overInner;
+  assert.equal(await dailyCount(over, 'arm', o.watchKey), '121');
+  assert.deepEqual(await armPending(over, o.watchKey, [TODAY]), { armed: 0, failed: 1 });
+  assert.equal(await dailyCount(over, 'arm', o.watchKey), '121');
+  assert.equal(over.scheduler.calls.length, 0);
 });
 
 test('armIndexedDates: 하루 발행 한도는 지켜보기마다 따로 센다', async () => {

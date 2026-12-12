@@ -109,6 +109,37 @@ test('메모리: 집합과 INCR, DEL', async () => {
   );
 });
 
+test('메모리: DECR 는 하나 줄이고 없는 키는 -1 이다', async () => {
+  const { kv, clock } = memory();
+  const isCommand = (err) => err instanceof KvError && err.code === 'KV_COMMAND';
+  // INCR 와 대칭이다: 있는 값은 하나 줄이고, 없는 키는 0 에서 시작해 -1 이 된다
+  assert.deepEqual(await kv.exec([['INCR', 'n'], ['INCR', 'n'], ['DECR', 'n'], ['GET', 'n']]), [1, 2, 1, '1']);
+  assert.deepEqual(await kv.exec([['DECR', 'n'], ['DECR', 'n'], ['GET', 'n']]), [0, -1, '-1']);
+  assert.deepEqual(await kv.exec([['DECR', 'none'], ['GET', 'none']]), [-1, '-1']);
+  // 음수에서 다시 늘릴 수 있다
+  assert.deepEqual(await kv.exec([['INCR', 'none'], ['GET', 'none']]), [0, '0']);
+  // 걸려 있던 만료는 그대로다. 만료된 키는 없는 키로 본다
+  const exat = Math.floor(clock.now() / 1000) + 600;
+  await kv.exec([['SET', 'ttl', '5', 'EXAT', exat]]);
+  assert.deepEqual(await kv.exec([['DECR', 'ttl']]), [4]);
+  clock.advanceMin(9);
+  assert.deepEqual(await kv.exec([['GET', 'ttl']]), ['4']);
+  clock.advanceMin(1);
+  assert.deepEqual(await kv.exec([['GET', 'ttl'], ['DECR', 'ttl']]), [null, -1]);
+  // 인자가 없거나 둘이면 배치 전체를 실행하지 않는다
+  for (const cmd of [['DECR'], ['DECR', 'n', 'm']]) {
+    await assert.rejects(kv.exec([['SET', 'first', 'v'], cmd]), isCommand, JSON.stringify(cmd));
+    assert.deepEqual(await kv.exec([['EXISTS', 'first']]), [0], JSON.stringify(cmd));
+  }
+  // 정수가 아닌 값과 형이 다른 키는 실행 중 오류다: 나머지 명령은 실행되고 값은 그대로다
+  await kv.exec([['SET', 'str', 'abc'], ['SET', 'float', '1.5'], ['SADD', 'set', 'm']]);
+  for (const key of ['str', 'float', 'set']) {
+    await assert.rejects(kv.exec([['SET', 'before', key], ['DECR', key], ['SET', 'after', key]]), isCommand, key);
+    assert.deepEqual(await kv.exec([['GET', 'before'], ['GET', 'after']]), [key, key]);
+  }
+  assert.deepEqual(await kv.exec([['GET', 'str'], ['GET', 'float'], ['SMEMBERS', 'set']]), ['abc', '1.5', ['m']]);
+});
+
 test('메모리: 모르는 명령은 KV_COMMAND 를 던진다', async () => {
   const { kv } = memory();
   await assert.rejects(kv.exec([['KEYS', '*']]), (err) => err instanceof KvError && err.code === 'KV_COMMAND');
@@ -131,6 +162,8 @@ test('메모리: 인자 형식이 틀린 명령이 섞이면 배치 전체를 �
     ['EXPIRE', 'k', '1.5'],
     ['EXPIREAT', 'k', 'x'],
     ['INCR', 'a', 'b'],
+    ['DECR'],
+    ['DECR', 'a', 'b'],
     ['HSET', 'h', 'f'],
     ['HSET', 'h', 'f', 'v', 'g'],
     ['HSETNX', 'h', 'f'],
@@ -263,6 +296,24 @@ test('Upstash: 응답의 result 를 순서대로 돌려준다', async () => {
     await kv.exec([['SET', 'a', '1'], ['GET', 'b'], ['HGETALL', 'h'], ['HSETNX', 'h', 'x', '1']]),
     ['OK', null, ['f', 'v'], 1],
   );
+});
+
+// Upstash 구현에는 명령 허용 목록이 없다. 횟수 제한 되돌리기 배치(DECR + EXPIRE)가 손대지 않은 채 나가는지 고정한다
+test('Upstash: DECR 와 EXPIRE 배치를 그대로 /multi-exec 로 보내고 정수 결과를 돌려준다', async () => {
+  const { kv, calls } = upstash(({ n }) =>
+    n === 1 ? jsonResponse(200, [{ result: 118 }, { result: 1 }]) : jsonResponse(200, { result: -1 }),
+  );
+  const batch = [
+    ['DECR', 'sh:dev:r:R:20412'],
+    ['EXPIRE', 'sh:dev:r:R:20412', 86460],
+  ];
+  assert.deepEqual(await kv.exec(batch), [118, 1]);
+  assert.equal(calls[0].url, 'https://upstash.example/multi-exec');
+  assert.deepEqual(calls[0].body, batch);
+  // 명령 하나도 그대로 나가고, 음수 결과도 그대로 돌려준다
+  assert.deepEqual(await kv.exec([['DECR', 'none']]), [-1]);
+  assert.equal(calls[1].url, 'https://upstash.example');
+  assert.deepEqual(calls[1].body, ['DECR', 'none']);
 });
 
 test('Upstash: HGETALL 이 객체나 null 로 와도 평면 배열로 맞춘다', async () => {

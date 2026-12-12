@@ -8,7 +8,9 @@ ADR-0012(`docs/decisions/0012-server-minimal-storage-guardian-push.md`)의 서�
 ## 맡는 것
 
 - 환경변수 읽기와 준비 상태(`config.js`), WatchCtx 조립(`context.js`)
-- 저장소 어댑터(`kv.js`), 키 유도와 형식 정규식(`keys.js`), 구독 봉인(`seal.js`), 횟수 제한(`limits.js`)
+- 저장소 어댑터(`kv.js`. 메모리 구현이 받는 명령은 머리 주석에 있다. 횟수 제한 되돌리기가 `DECR`를 쓴다), 키 유도와 형식
+  정규식(`keys.js`), 구독 봉인(`seal.js`), 횟수 제한(`limits.js`: 먼저 세는 `hitRate`, 엿보고 세는 `peekRate`·`countRate`, 먼저 세고
+  실패하면 되돌리는 `reserveRate`·`releaseRate`)
 - 네 레코드 읽기·쓰기(`records.js`)
 - 예약 어댑터와 서명 검증(`scheduler.js`), 예약 걸기(`arm.js`), 예약 처리 판정표(`due.js`)
 - 바깥 호출 시간 한도(`timeout.js`). `AbortSignal.timeout`을 쓰지 않는다(`docs/engineering-notes.md`의 Node 22 항목)
@@ -69,11 +71,21 @@ ADR-0012(`docs/decisions/0012-server-minimal-storage-guardian-push.md`)의 서�
 - **다시 등록은 쓰기 토큰이 바뀔 때만 환자 구독을 지운다**(`registerWatch`의 `writeWatch(..., { dropPatientSub })`, 같은 배치).
   같은 토큰의 재시도(응답을 잃은 등록)는 남긴다. 옛 토큰을 가진 기기가 '돌아왔어요'를 누르지 못하는 채 마감 알림을 계속 받지 않게
   하려는 것이다. 보호자 구독은 늘 남긴다.
-- **예약 발행은 지켜보기당 하루 120건(`arm`)이고, 예약 업체가 받은 것만 센다.** `armDay`가 발행 전에 `peekRate`로 엿보고, 받았을 때만
-  걸림 표시를 쓰기 전에 `countRate`로 센다. 한도에 닿으면 남은 마감은 실패로 세고 멈춘다. 실패한 발행은 `armFail`(하루 40건)에 따로
-  센다. 넘으면 그 호출에서 그 지켜보기의 남은 마감을 시도하지 않지만, 다음 호출의 성공은 막지 않는다. 실패를 `arm`에 세면 예약 업체
-  장애 동안의 다시 올리기가 그날의 한도를 써 버려, 업체가 돌아와도 하루 이틀 알림이 나가지 않는다(최종 검토 I1).
-  오늘 함께 있음이 켜진 날은 걸지 않는다(끄면 다시 건다).
+- **예약 발행은 지켜보기당 하루 120건(`arm`)이고, 예약 업체가 받은 것만 계수기에 남는다.** `armRole`(`arm.js`)이 발행 전에
+  `reserveRate`로 먼저 세어 자리를 잡는다. 예약 업체가 받으면 자리를 그대로 두고(따로 세지 않는다) 걸림 표시를 쓰고, 받지 않으면
+  `releaseRate`로 자리를 돌려준다. 먼저 세므로 동시에 여러 호출이 걸어도 받은 발행은 120건을 넘지 않는다. 자리를 못 잡으면(한도에
+  닿음) 남은 마감은 실패로 세고 멈춘다. 한도를 넘겨 센 것은 `reserveRate`가 바로 되돌려 계수기가 120 위에 쌓이지 않는다.
+  실패한 발행은 `armFail`(하루 40건)에 따로 센다. 넘으면 그 호출에서 그 지켜보기의 남은 마감을 시도하지 않지만, 다음 호출의 성공은
+  막지 않는다. 실패한 발행의 자리를 돌려주지 않으면 예약 업체 장애 동안의 다시 올리기가 그날의 한도를 써 버려, 업체가 돌아와도
+  하루 이틀 알림이 나가지 않는다(최종 검토 I1). 오늘 함께 있음이 켜진 날은 걸지 않는다(끄면 다시 건다).
+- **자리를 돌려줄 때는 자리를 잡은 창의 키를 줄인다.** `releaseRate`는 `reserveRate`가 준 자리(`{ rule, key }`)의 키를 그대로 쓰고,
+  지금 시각으로 키를 다시 계산하지 않는다. 다시 계산하면 UTC 자정을 넘긴 발행이 새 창에 -1짜리 계수기를 만들고(그날 121건이 된다)
+  옛 창에는 1건이 남는다. 되돌리는 배치(`DECR`)에는 같은 키의 `EXPIRE`를 함께 둔다(만료 없는 키가 남지 않게). 자리를 돌려주지
+  못하는 경우는 둘이다: 발행 도중 함수가 죽거나, 돌려주는 순간 저장소가 실패한 경우다. 뒤쪽은 다른 저장소 장애처럼 `KvError`를
+  그대로 던진다(마감 올리기와 하루 1회 예약은 503, 구독·함께 있음 끄기 뒤의 다시 걸기는 삼킨다). 그 자리 1건은 그날 창에 남아
+  그만큼 덜 건다. 넘기는 방향은 없다.
+- **푸시 한도(`push`·`patientPush`)는 먼저 세지 않는다.** `notify.js`가 보내기 전에 `peekRate`로 엿보고 푸시 서비스가 받았을 때만
+  `countRate`로 센다. 동시에 보내면 한도를 조금 넘을 수 있다. `reserveRate`·`releaseRate`를 쓰는 곳은 예약 걸기(`arm`)뿐이다.
 - **보호자 예약과 환자 예약은 `arm`·`armFail` 한도와 `armed`·`failed`(`armFailed`) 집계를 함께 쓴다.** `armDay`는 날짜마다 보호자
   마감을 모두 건 뒤 환자 구독이 있으면 환자 마감을 건다. 그래서 한도에 닿으면 환자 예약이 먼저 빠진다(보호자 알림이 앞선다).
   환자 구독이 있는지는 `armPending`이 지켜보기마다 한 번 스스로 읽는다(`patientSubExists`).
@@ -144,6 +156,10 @@ ADR-0012(`docs/decisions/0012-server-minimal-storage-guardian-push.md`)의 서�
 - 스위치가 꺼졌을 때의 예약 처리는 보낼 시각이 된 마감으로 시험한다. 이른 시각으로 부르면 `SKIP_EARLY`로도 보내지 않으므로
   스위치를 지워도 시험이 통과한다.
 - 데모 세션은 운영 설정(`VERCEL_ENV=production`)과 미리보기 설정 둘 다로 시험한다.
+- 예약 발행 한도의 먼저 세기와 되돌리기는 `test/watch-keys.test.js`(`reserveRate`·`releaseRate`: 한도, 되돌리는 배치의 `EXPIRE`,
+  잡은 창의 키), `test/watch-outbound.test.js`(동시 호출 다섯에 발행 1건, 발행 중 창이 바뀐 경우, 되돌리기에서 저장소가 실패한 경우),
+  `test/watch-routes.test.js`(되돌리기 저장소 실패의 503), `test/watch-kv.test.js`(메모리 구현의 `DECR`, Upstash 구현이 `DECR`
+  배치를 그대로 보내는지)가 고정한다.
 - 환자 줄은 `test/watch-patient.test.js`(구독·해지·다시 등록·삭제, 다시 등록과 겹친 구독 지우기가 새 기기의 구독을 남기는지),
   `test/watch-patient-push.test.js`(예약 한도 공유, 환자 줄 판정, 보호자 표시를 건드리지 않음)가 고정한다. `deleteSubIfId`가 그 역할의
   저장된 `subId`가 같을 때만 지우는지는 `test/watch-records.test.js`가 본다.
