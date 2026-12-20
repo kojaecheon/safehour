@@ -382,7 +382,10 @@ function fakeTimers() {
   };
 }
 
-/** 약속이 끝날 때까지 짧은 타이머(준비 확인·갱신 한도)를 하나씩 부른다 */
+/**
+ * 약속이 끝날 때까지 짧은 타이머(준비 확인·갱신 한도)를 하나씩 부른다. 한도는 until 과 같이 바퀴 수가 아니라 실제 시각 2초다:
+ * 부하가 크면 webcrypto 의 digest(스레드 풀)가 몇백 바퀴보다 늦게 끝난다(CI 에서 100번 한도가 모자라 실패한 적이 있다)
+ */
 async function drive(promise, timers, maxDelay = SW_UPDATE_TIMEOUT_MS) {
   let done = false;
   let value;
@@ -390,7 +393,8 @@ async function drive(promise, timers, maxDelay = SW_UPDATE_TIMEOUT_MS) {
     done = true;
     value = result;
   });
-  for (let i = 0; i < 100 && !done; i += 1) {
+  const deadline = Date.now() + 2000;
+  while (!done && Date.now() < deadline) {
     await settle(5);
     if (done) break;
     const next = [...timers.pending.entries()].filter(([, timer]) => timer.ms <= maxDelay).sort((a, b) => a[1].ms - b[1].ms)[0];
@@ -535,14 +539,18 @@ function twoTabs(options = {}) {
   };
 }
 
-/** 붙잡은 응답을 늦게 온 것부터 하나씩 보낸다(두 탭의 응답이 거꾸로 닿는 경우). done 이 끝날 때까지 */
+/**
+ * 붙잡은 응답을 늦게 온 것부터 하나씩 보낸다(두 탭의 응답이 거꾸로 닿는 경우). done 이 끝날 때까지. 한도는 drive 와 같이 실제
+ * 시각 2초다(바퀴 수로 세면 부하가 클 때 모자란다)
+ */
 async function deliverLatestFirst(server, done) {
   let finished = false;
   done.then(() => {
     finished = true;
   });
   await settle(60);
-  for (let i = 0; i < 50 && !finished; i += 1) {
+  const deadline = Date.now() + 2000;
+  while (!finished && Date.now() < deadline) {
     if (server.held.length > 0) server.deliver(server.held.length - 1);
     await settle(30);
   }
