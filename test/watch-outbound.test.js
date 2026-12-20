@@ -19,6 +19,7 @@ import {
 import { DUE_OUTCOME, processDue } from '../lib/server/watch/due.js';
 import {
   DAY_FIELD,
+  SUB_ROLE,
   claimDayField,
   indexMembers,
   readDay,
@@ -554,8 +555,14 @@ test('armPending: 예약 어댑터가 던지거나 messageId 가 없으면 실�
     throw new Error('어댑터 실패');
   };
   assert.deepEqual(await armPending(ctx, watchKey, [TODAY]), { armed: 0, failed: 2 });
+  // 던진 발행도 실패한 발행이다. 잡은 자리를 돌려주고 armFail 에 센다
+  assert.equal(await dailyCount(ctx, 'arm', watchKey), '0');
+  assert.equal(await dailyCount(ctx, 'armFail', watchKey), '2');
   ctx.scheduler.schedule = async () => ({ ok: true });
   assert.deepEqual(await armPending(ctx, watchKey, [TODAY]), { armed: 0, failed: 2 });
+  // messageId 가 없는 응답도 같다
+  assert.equal(await dailyCount(ctx, 'arm', watchKey), '0');
+  assert.equal(await dailyCount(ctx, 'armFail', watchKey), '4');
   assert.deepEqual((await readDay(ctx, watchKey, TODAY)).armed, {});
 });
 
@@ -615,11 +622,28 @@ test('armPending: 오늘 함께 있음인 날짜는 걸지 않는다(검토 B2)'
   assert.deepEqual((await readDay(ctx, watchKey, TODAY)).armed, {});
 });
 
+/** 그 시각이 든 하루 창(UTC)의 계수기 키 */
+const dailyCounterKey = (ctx, bucket, watchKey, ms = ctx.now()) =>
+  ctx.keys.rate(rateKeyOf({ bucket, subject: watchKey }, SECRET), Math.floor(ms / 86_400_000));
+
 /** 지켜보기의 지금 하루 창 계수기 값(없으면 null) */
 async function dailyCount(ctx, bucket, watchKey) {
-  const counter = ctx.keys.rate(rateKeyOf({ bucket, subject: watchKey }, SECRET), Math.floor(ctx.now() / 86_400_000));
-  const [value] = await ctx.kv.exec([['GET', counter]]);
+  const [value] = await ctx.kv.exec([['GET', dailyCounterKey(ctx, bucket, watchKey)]]);
   return value;
+}
+
+/** 지켜보기의 지금 하루 창 arm 계수기에 닿는 INCR·DECR 배치 수를 센다. 부른 뒤의 배치만 센다 */
+function countArmBatches(ctx, watchKey) {
+  const key = dailyCounterKey(ctx, 'arm', watchKey);
+  const seen = { INCR: 0, DECR: 0 };
+  const inner = ctx.kv;
+  ctx.kv = {
+    async exec(batch) {
+      for (const name of ['INCR', 'DECR']) if (batch.some((c) => c[0] === name && c[1] === key)) seen[name] += 1;
+      return inner.exec(batch);
+    },
+  };
+  return seen;
 }
 
 // 최종 검토(2026-11-15)에서 성공한 발행만 세게 바꿨다. 한도를 넘겨 센 것은 바로 되돌리므로 계수기는 120 에서 멈춘다(예전에는 121)
@@ -628,8 +652,11 @@ test('armPending: 지켜보기마다 하루 120건까지 발행하고, 넘으면
   const { watchKey } = await seed(ctx, { deadlines: ['14:30', '15:00', '16:00'] });
   await replaceDays(ctx, watchKey, [{ date: TOMORROW, deadlines: ['10:00'] }]);
   for (let i = 0; i < 119; i += 1) await countRate(ctx, 'arm', watchKey);
+  const batches = countArmBatches(ctx, watchKey);
   // 120번째는 발행하고, 121번째에서 막히면 그날 남은 마감과 다음 날짜의 마감까지 발행하지 않는다
   assert.deepEqual(await armPending(ctx, watchKey, [TODAY, TOMORROW]), { armed: 1, failed: 3 });
+  // 자리를 못 잡은 뒤로는 남은 마감마다 자리를 다시 잡아 보지 않는다(120번째 INCR, 121번째 INCR 과 되돌리는 DECR 뿐)
+  assert.deepEqual(batches, { INCR: 2, DECR: 1 });
   assert.deepEqual(
     ctx.scheduler.calls.map((c) => `${c.body.d} ${c.body.t}`),
     [`${TODAY} 14:30`],
@@ -637,9 +664,10 @@ test('armPending: 지켜보기마다 하루 120건까지 발행하고, 넘으면
   // 막힌 뒤로는 계수기가 120 그대로다(넘겨 센 것은 되돌린다). 한도에 막힌 것은 실패한 발행이 아니라 armFail 에도 세지 않는다
   assert.equal(await dailyCount(ctx, 'arm', watchKey), '120');
   assert.equal(await dailyCount(ctx, 'armFail', watchKey), null);
-  // 다음 호출도 발행하지 않는다
+  // 다음 호출도 발행하지 않는다. 자리를 잡아 보는 것은 첫 마감 한 번이다
   assert.deepEqual(await armPending(ctx, watchKey, [TODAY, TOMORROW]), { armed: 0, failed: 3 });
   assert.equal(ctx.scheduler.calls.length, 1);
+  assert.deepEqual(batches, { INCR: 3, DECR: 2 });
   // 걸지 못한 마감은 표시가 없어 다음 창(UTC 자정 = 09:00 KST)에 다시 건다
   ctx.clock.set('2026-11-21T00:00:00Z');
   assert.deepEqual(await armPending(ctx, watchKey, [TOMORROW]), { armed: 1, failed: 0 });
@@ -684,10 +712,6 @@ test('armPending: 실패가 하루 40건(armFail)을 넘으면 이번 호출에�
 });
 
 // ---- 예약 발행 한도: 먼저 세고 실패하면 되돌린다 ----
-
-/** 그 시각이 든 하루 창(UTC)의 계수기 키 */
-const dailyCounterKey = (ctx, bucket, watchKey, ms = ctx.now()) =>
-  ctx.keys.rate(rateKeyOf({ bucket, subject: watchKey }, SECRET), Math.floor(ms / 86_400_000));
 
 /** 발행을 조금 늦추는 예약 업체로 바꾼다. 동시에 부른 호출들이 발행이 끝나기 전에 한도를 보게 된다 */
 function slowPublish(ctx, ms = 5) {
@@ -862,6 +886,94 @@ test('armPending: 자리를 돌려주다 저장소가 실패하면 KvError 를 �
   assert.deepEqual(await armPending(over, o.watchKey, [TODAY]), { armed: 0, failed: 1 });
   assert.equal(await dailyCount(over, 'arm', o.watchKey), '121');
   assert.equal(over.scheduler.calls.length, 0);
+});
+
+test('armPending: 자리를 못 잡은 호출은 그 뒤 다른 호출이 자리를 돌려줘도 이번 호출에서는 다시 잡지 않는다(보호자 먼저)', async () => {
+  /**
+   * 계수기 119. 호출 X(오늘 14:30)가 마지막 자리를 잡고 발행하는 동안, 환자 구독이 있는 호출 Y(내일)가 보호자 첫 마감에서
+   * 자리를 못 잡는다. Y 가 넘겨 센 것을 되돌린 바로 뒤 X 의 발행이 실패해 자리가 돌아온다. Y 가 그 자리를 다시 잡으면
+   * 보호자 마감을 건너뛰고 뒤 마감이나 환자 예약만 걸게 된다.
+   */
+  async function run(deadlines) {
+    const ctx = testCtx();
+    const { watchKey } = await seed(ctx);
+    await replaceDays(ctx, watchKey, [{ date: TOMORROW, deadlines }]);
+    for (let i = 0; i < 119; i += 1) await countRate(ctx, 'arm', watchKey);
+    let enterX;
+    const xPublishing = new Promise((resolve) => {
+      enterX = resolve;
+    });
+    let releaseX;
+    const yCapped = new Promise((resolve) => {
+      releaseX = resolve;
+    });
+    const inner = ctx.scheduler.schedule;
+    ctx.scheduler.schedule = async (args) => {
+      if (args.body.d !== TODAY) return inner(args);
+      ctx.scheduler.calls.push(args);
+      enterX();
+      await yCapped;
+      return { ok: false };
+    };
+    const x = armPending(ctx, watchKey, [TODAY]);
+    await xPublishing;
+    // X 는 환자 구독이 없을 때 읽었다. Y 부터 환자 줄도 본다
+    const { subscription } = subscriptionFixture();
+    await writeSub(ctx, watchKey, { subId: newSubId(), ...subscription, lang: 'ko' }, '2026-11-25', { role: SUB_ROLE.PATIENT });
+    // Y 의 첫 되돌리기(DECR) 배치가 끝나면 X 를 실패로 끝내고, X 가 자리를 돌려줄 때까지 Y 를 붙잡는다
+    let undone = false;
+    const kvInner = ctx.kv;
+    ctx.kv = {
+      async exec(batch) {
+        const out = await kvInner.exec(batch);
+        if (!undone && hasCommand(batch, 'DECR')) {
+          undone = true;
+          releaseX();
+          await x;
+        }
+        return out;
+      },
+    };
+    const y = await armPending(ctx, watchKey, [TOMORROW]);
+    assert.deepEqual(await x, { armed: 0, failed: 1 });
+    return { ctx, watchKey, y };
+  }
+
+  for (const deadlines of [['10:00'], ['10:00', '11:00']]) {
+    const { ctx, watchKey, y } = await run(deadlines);
+    // Y 는 발행을 시도하지 않았다. 보호자·환자 모두 걸림 표시가 없다
+    assert.deepEqual(y, { armed: 0, failed: deadlines.length * 2 }, deadlines.join(','));
+    assert.deepEqual(
+      ctx.scheduler.calls.filter((c) => c.body.d === TOMORROW),
+      [],
+    );
+    const day = await readDay(ctx, watchKey, TOMORROW);
+    assert.deepEqual(day.armed, {});
+    assert.deepEqual(day.patientArmed, {});
+    // 돌아온 자리는 남아 있어 다음 호출이 보호자 첫 마감부터 건다
+    assert.equal(await dailyCount(ctx, 'arm', watchKey), '119');
+  }
+});
+
+test('armPending: 자리를 잡는 배치가 저장소에서 실행된 뒤 응답을 잃으면 KvError 를 던지고, 그 자리 1건은 그날 창에 남는다', async () => {
+  const ctx = testCtx();
+  const { watchKey } = await seed(ctx);
+  const key = dailyCounterKey(ctx, 'arm', watchKey);
+  const inner = ctx.kv;
+  ctx.kv = {
+    async exec(batch) {
+      const out = await inner.exec(batch);
+      // 저장소는 실행했지만 응답이 오지 않는다(시간 초과 등)
+      if (batch.some((c) => c[0] === 'INCR' && c[1] === key)) throw new KvError('KV_UNAVAILABLE');
+      return out;
+    },
+  };
+  await assert.rejects(armPending(ctx, watchKey, [TODAY]), KvError);
+  ctx.kv = inner;
+  assert.equal(ctx.scheduler.calls.length, 0);
+  assert.equal(await dailyCount(ctx, 'arm', watchKey), '1');
+  assert.equal(await dailyCount(ctx, 'armFail', watchKey), null);
+  assert.deepEqual((await readDay(ctx, watchKey, TODAY)).armed, {});
 });
 
 test('armIndexedDates: 하루 발행 한도는 지켜보기마다 따로 센다', async () => {

@@ -498,7 +498,8 @@ describe('환자와 보호자 흐름', () => {
       },
     };
     const lines = captureLogs();
-    // 다른 저장소 장애와 같은 503 이다. 클라이언트는 실패한 업로드로 보고 다시 올린다
+    // 다른 저장소 장애와 같은 503 이다. 클라이언트는 실패한 업로드로 보고 uploadPending 만 남긴다. armFailed 가 없어 60초 재시도는
+    // 걸리지 않고, 다음 계기(앱 열기, 화면 복귀, 일정 변경, 온라인 복귀, 자정 등)의 업로드나 하루 1회 예약이 다시 건다
     assert.deepEqual(await expectStatus(await h.deadlines(call('PUT', '/api/watch/deadlines', deadlinesBody(days))), 503), UNAVAILABLE);
     assert.deepEqual(
       await expectStatus(await h.cronArm(call('GET', '/api/cron/watch-arm', undefined, { headers: BEARER })), 503),
