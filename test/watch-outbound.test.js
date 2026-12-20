@@ -6,7 +6,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { PUSH_KIND, PUSH_TEXT_KEY, pushPayload } from '../lib/server/watch/text.js';
-import { pushToGuardian, pushToSubscription } from '../lib/server/watch/notify.js';
+import { pushConfirmedOnce, pushToGuardian, pushToSubscription } from '../lib/server/watch/notify.js';
+import { subscribeGuardian } from '../lib/server/watch/guardian.js';
+import { markBack } from '../lib/server/watch/patient.js';
 import {
   CRON_BUDGET_MS,
   EARLY_TOLERANCE_MS,
@@ -35,6 +37,7 @@ import { KvError } from '../lib/server/watch/kv.js';
 import { safety } from '../src/i18n/messages/notifications.js';
 import { translate } from '../src/i18n/index.js';
 import { NOTIFY_TITLE_KEY } from '../lib/notify/text.js';
+import { watchNotificationTag, watchTagPart } from '../src/guardian/watchTag.js';
 import { IDS, SECRET, subscriptionFixture, testCtx } from './watch-fixtures.js';
 
 const TODAY = '2026-11-20';
@@ -116,6 +119,11 @@ const isRateRead = (batch) => batch.some((c) => c[0] === 'GET' && String(c[1]).i
 const isClaim = (batch, time = '14:30') => batch.some((c) => c[0] === 'HSETNX' && c[2] === DAY_FIELD.pushed(time));
 const sentBody = (ctx, i = 0) => JSON.parse(ctx.push.sent[i].payload);
 const due = (watchKey, time = '14:30', date = TODAY) => ({ watchKey, date, time });
+/** 그 지켜보기의 지금 보호자 구독으로 만든 마감 태그 (서버와 기기가 함께 쓰는 src/guardian/watchTag.js) */
+const tagOfSub = async (ctx, watchKey, time = '14:30', date = TODAY) =>
+  watchNotificationTag(date, time, watchTagPart((await readSub(ctx, watchKey)).subId));
+const SUB_A = 'A'.repeat(22);
+const SUB_B = 'B'.repeat(22);
 
 // ---- 문구 ----
 
@@ -197,10 +205,48 @@ test('문구: payload 는 title·body·url·tag 뿐이고 url 은 /g 다', () =>
   const overdue = JSON.parse(pushPayload(PUSH_KIND.OVERDUE, { date: TODAY, time: '14:30', lang: 'en' }, REVIEWS[0]));
   const confirmed = JSON.parse(pushPayload(PUSH_KIND.CONFIRMED, { date: TODAY, time: '14:30', lang: 'en' }, REVIEWS[0]));
   const device = JSON.parse(pushPayload(PUSH_KIND.DEVICE_CHANGED, { lang: 'en' }, REVIEWS[0]));
-  // 확인 알림이 같은 마감의 마감 지남 알림을 갈아 끼운다
+  // subId 없이 만든 tag 는 구분 값 없는 옛 모양이다(구분 값이 붙는 경우는 아래 시험)
   assert.equal(overdue.tag, 'sh-watch-2026-11-20-14:30');
   assert.equal(confirmed.tag, overdue.tag);
   assert.equal(device.tag, 'sh-watch-device');
+});
+
+test('문구: 마감 지남과 복귀 확인의 tag 끝에는 구독 id 를 줄인 8자가 붙고, 같은 구독이면 두 종류의 tag 가 같다', () => {
+  for (const lang of LANGS) {
+    for (const reviewed of REVIEWS) {
+      const input = { date: TODAY, time: '14:30', lang, subId: SUB_A };
+      const overdue = JSON.parse(pushPayload(PUSH_KIND.OVERDUE, input, reviewed));
+      const confirmed = JSON.parse(pushPayload(PUSH_KIND.CONFIRMED, input, reviewed));
+      assert.equal(overdue.tag, 'sh-watch-2026-11-20-14:30-148b919b', lang);
+      assert.equal(overdue.tag, watchNotificationTag(TODAY, '14:30', watchTagPart(SUB_A)), lang);
+      // 같은 구독이면 확인 알림이 같은 마감의 마감 지남 알림을 갈아 끼운다
+      assert.equal(confirmed.tag, overdue.tag, lang);
+      // payload 는 여전히 네 값뿐이고 구독 id 원문은 어디에도 없다
+      for (const p of [overdue, confirmed]) {
+        assert.deepEqual(Object.keys(p).sort(), ['body', 'tag', 'title', 'url']);
+        assert.ok(!JSON.stringify(p).includes(SUB_A), 'payload 에 구독 id 원문이 있다');
+      }
+    }
+  }
+  // 구독이 다르면 같은 날짜·시각이어도 tag 가 다르다(두 환자의 같은 분 마감이 서로 갈아 끼우지 않는다)
+  const a = JSON.parse(pushPayload(PUSH_KIND.OVERDUE, { date: TODAY, time: '14:30', lang: 'ko', subId: SUB_A }, REVIEWS[0]));
+  const b = JSON.parse(pushPayload(PUSH_KIND.OVERDUE, { date: TODAY, time: '14:30', lang: 'ko', subId: SUB_B }, REVIEWS[0]));
+  assert.equal(b.tag, 'sh-watch-2026-11-20-14:30-1c7e2345');
+  assert.notEqual(a.tag, b.tag);
+  assert.equal(a.body, b.body, '문구는 같다(서버에 환자 이름이 없다)');
+});
+
+test('문구: subId 가 없거나 형식이 틀려도 null 이 아니고 옛 모양 tag 로 만든다. 환자 마감 알림과 기기 바뀜은 subId 를 줘도 그대로다', () => {
+  const base = { date: TODAY, time: '14:30', lang: 'ko' };
+  for (const kind of [PUSH_KIND.OVERDUE, PUSH_KIND.CONFIRMED]) {
+    for (const subId of [undefined, null, '', 'short', 'A'.repeat(21), 'A'.repeat(23), `${'A'.repeat(21)}=`, 42, {}]) {
+      const payload = pushPayload(kind, { ...base, subId }, REVIEWS[0]);
+      assert.notEqual(payload, null, `${kind} ${JSON.stringify(subId)}: 알림을 버리지 않는다`);
+      assert.equal(JSON.parse(payload).tag, 'sh-watch-2026-11-20-14:30', `${kind} ${JSON.stringify(subId)}`);
+    }
+  }
+  assert.equal(JSON.parse(pushPayload(PUSH_KIND.PATIENT_REMINDER, { ...base, subId: SUB_A }, REVIEWS[0])).tag, 'sh-back-2026-11-20-14:30');
+  assert.equal(JSON.parse(pushPayload(PUSH_KIND.DEVICE_CHANGED, { ...base, subId: SUB_A }, REVIEWS[0])).tag, 'sh-watch-device');
 });
 
 test('문구: 모르는 kind, 형식이 틀린 시각은 null 이다', () => {
@@ -1150,11 +1196,90 @@ test('processDue: 확인이 없으면 한 번 보낸다', async () => {
   assert.equal(ctx.push.sent.length, 1);
   const body = sentBody(ctx);
   assert.equal(body.body, translate(PUSH_TEXT_KEY[PUSH_KIND.OVERDUE], 'ko', { time: '14:30' }));
-  assert.equal(body.tag, 'sh-watch-2026-11-20-14:30');
+  // tag 끝의 8자는 그 지켜보기의 보호자 구독 id 를 줄인 값이다
+  const { subId } = await readSub(ctx, watchKey);
+  assert.equal(body.tag, `sh-watch-2026-11-20-14:30-${watchTagPart(subId)}`);
+  assert.match(body.tag, /^sh-watch-2026-11-20-14:30-[0-9a-f]{8}$/);
   assert.deepEqual((await readDay(ctx, watchKey, TODAY)).pushed, ['14:30']);
-  // 결과에 식별 값·날짜·시각이 없다
+  // 결과에 식별 값·날짜·시각·태그의 구분 값이 없다
   const blob = JSON.stringify(r);
-  for (const raw of [watchKey, TODAY, '14:30']) assert.ok(!blob.includes(raw), raw);
+  for (const raw of [watchKey, TODAY, '14:30', subId, watchTagPart(subId), 'sh-watch']) assert.ok(!blob.includes(raw), raw);
+  // 구독 id 원문과 구분 값은 암호화되는 payload 의 tag 말고는 나가지 않는다: Topic, 예약 본문, 중복 제거 id 에 없다
+  const outside = JSON.stringify([ctx.push.sent[0].topic, ctx.push.sent[0].subscription, ctx.scheduler.calls]);
+  for (const raw of [subId, watchTagPart(subId)]) assert.ok(!outside.includes(raw), raw);
+  assert.ok(!ctx.push.sent[0].payload.includes(subId), 'payload 에 구독 id 원문이 있다');
+});
+
+test('processDue: 한 기기에서 구독한 두 지켜보기의 같은 분 마감 푸시는 tag 가 달라 서로 갈아 끼우지 않는다', async () => {
+  const ctx = testCtx();
+  const first = await seed(ctx, { sub: null });
+  const second = await seed(ctx, { watchId: OTHER_WATCH_ID, sub: null });
+  // 같은 휴대폰의 브라우저 구독 하나로 두 환자를 구독했다(구독 id 는 지켜보기마다 다르다)
+  const { subscription } = subscriptionFixture();
+  await writeSub(ctx, first.watchKey, { subId: newSubId(), ...subscription, lang: 'ko' }, '2026-11-25');
+  await writeSub(ctx, second.watchKey, { subId: newSubId(), ...subscription, lang: 'ko' }, '2026-11-25');
+  ctx.clock.set('2026-11-20T05:40:00Z'); // 14:40 KST
+  assert.equal((await processDue(ctx, due(first.watchKey))).outcome, DUE_OUTCOME.SENT);
+  assert.equal((await processDue(ctx, due(second.watchKey))).outcome, DUE_OUTCOME.SENT);
+  assert.equal(ctx.push.sent.length, 2);
+  assert.deepEqual(ctx.push.sent[0].subscription, ctx.push.sent[1].subscription, '같은 기기로 갔다');
+  const [tagA, tagB] = [sentBody(ctx, 0).tag, sentBody(ctx, 1).tag];
+  assert.equal(tagA, await tagOfSub(ctx, first.watchKey));
+  assert.equal(tagB, await tagOfSub(ctx, second.watchKey));
+  assert.notEqual(tagA, tagB, '두 환자의 마감 지남이 알림 칸에 따로 남는다');
+  // 날짜·시각 부분은 같다: 다른 것은 끝의 구분 값뿐이다
+  assert.equal(tagA.slice(0, -9), tagB.slice(0, -9));
+  assert.equal(tagA.slice(0, -9), 'sh-watch-2026-11-20-14:30');
+});
+
+test('복귀 확인: 같은 구독이면 마감 지남과 tag 가 같아 갈아 끼우고, 다른 환자의 마감 지남은 건드리지 않는다', async () => {
+  const ctx = testCtx();
+  const first = await seed(ctx, { sub: null });
+  const second = await seed(ctx, { watchId: OTHER_WATCH_ID, sub: null });
+  const { subscription } = subscriptionFixture();
+  await writeSub(ctx, first.watchKey, { subId: newSubId(), ...subscription, lang: 'ko' }, '2026-11-25');
+  await writeSub(ctx, second.watchKey, { subId: newSubId(), ...subscription, lang: 'ko' }, '2026-11-25');
+  ctx.clock.set('2026-11-20T05:40:00Z');
+  await processDue(ctx, due(first.watchKey));
+  await processDue(ctx, due(second.watchKey));
+  // 첫 환자가 '돌아왔어요'를 눌렀다
+  assert.equal(await pushConfirmedOnce(ctx, first.watchKey, TODAY, '14:30'), 'SENT');
+  assert.equal(ctx.push.sent.length, 3);
+  const [overdueA, overdueB, confirmedA] = [0, 1, 2].map((i) => sentBody(ctx, i));
+  assert.equal(confirmedA.body, translate(PUSH_TEXT_KEY[PUSH_KIND.CONFIRMED], 'ko', { time: '14:30' }));
+  assert.equal(confirmedA.tag, overdueA.tag, '같은 환자의 마감 지남을 갈아 끼운다');
+  assert.equal(confirmedA.tag.slice(-8), watchTagPart((await readSub(ctx, first.watchKey)).subId));
+  assert.notEqual(confirmedA.tag, overdueB.tag, '다른 환자의 마감 지남 줄은 남는다');
+});
+
+test('복귀 확인: 마감 지남을 보낸 뒤 다시 구독하면 구독 id 가 바뀌어 복귀 확인의 tag 가 달라진다(받아들인 동작)', async () => {
+  // 서버는 같은 주소의 다시 구독에도 구독 id 를 새로 만든다(guardian.js subscribeGuardian). 그래서 마감 지남과 복귀 확인 사이에
+  // 다시 구독이 끼면 복귀 확인이 마감 지남 줄을 갈아 끼우지 못하고 두 줄이 된다. 알림이 늘어나는 방향이라 받아들였다
+  // (docs/engineering-notes.md). 다시 구독 뒤에도 tag 를 유지하려면 저장이나 계약을 바꿔야 한다
+  const ctx = testCtx();
+  const { watchKey } = await seed(ctx, { sub: null });
+  const { subscription } = subscriptionFixture();
+  const first = await subscribeGuardian(ctx, { watchId: IDS.watchId, subscription, lang: 'ko' });
+  assert.equal(first.ok, true);
+  ctx.clock.set('2026-11-20T05:40:00Z');
+  assert.equal((await processDue(ctx, due(watchKey))).outcome, DUE_OUTCOME.SENT);
+  const overdue = sentBody(ctx, 0);
+  assert.equal(overdue.tag, watchNotificationTag(TODAY, '14:30', watchTagPart(first.subId)));
+
+  // 같은 기기가 다시 구독한다(언어 바뀜의 다시 맞추기, 다시 켜기, 다시 받기)
+  const second = await subscribeGuardian(ctx, { watchId: IDS.watchId, subscription, lang: 'en' });
+  assert.equal(second.ok, true);
+  assert.notEqual(second.subId, first.subId);
+  assert.equal(ctx.push.sent.length, 1, '같은 기기라 기기 바뀜 알림은 없다');
+
+  ctx.clock.set('2026-11-20T05:45:00Z');
+  const back = await markBack(ctx, { watchId: IDS.watchId, writeToken: IDS.writeToken, date: TODAY, by: '14:30' });
+  assert.equal(back.ok, true);
+  assert.equal(ctx.push.sent.length, 2);
+  const confirmed = sentBody(ctx, 1);
+  assert.equal(confirmed.body, translate(PUSH_TEXT_KEY[PUSH_KIND.CONFIRMED], 'en', { time: '14:30' }));
+  assert.equal(confirmed.tag, watchNotificationTag(TODAY, '14:30', watchTagPart(second.subId)));
+  assert.notEqual(confirmed.tag, overdue.tag, '두 줄이 된다(유실은 아니다)');
 });
 
 test('processDue: 같은 예약이 두 번 와도 한 번만 보낸다', async () => {
@@ -1306,7 +1431,8 @@ test('processDue: 자정 경계, 어제 23:55 마감은 다음 날 00:05 에 보
   const { watchKey } = await seed(ctx, { deadlines: ['23:55'] });
   ctx.clock.set('2026-11-20T15:05:00Z'); // 11-21 00:05 KST
   assert.deepEqual(await processDue(ctx, due(watchKey, '23:55')), { outcome: 'SENT', retry: false, statusClass: '2xx' });
-  assert.equal(sentBody(ctx).tag, 'sh-watch-2026-11-20-23:55');
+  assert.equal(sentBody(ctx).tag, await tagOfSub(ctx, watchKey, '23:55'));
+  assert.match(sentBody(ctx).tag, /^sh-watch-2026-11-20-23:55-[0-9a-f]{8}$/, '날짜는 마감의 날짜다');
 });
 
 test('processDue: 푸시 서비스가 RETRY 면 권리를 돌려놓고 retry 가 참이다. 다시 부르면 보낸다', async () => {

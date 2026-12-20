@@ -27,6 +27,7 @@ import { countRate, hitRate } from '../lib/server/watch/limits.js';
 import { KvError } from '../lib/server/watch/kv.js';
 import { markBack, putDeadlines, registerWatch } from '../lib/server/watch/patient.js';
 import { translate } from '../src/i18n/index.js';
+import { watchTagPart } from '../src/guardian/watchTag.js';
 import { IDS, SECRET, subscriptionFixture, testCtx } from './watch-fixtures.js';
 
 const TODAY = '2026-11-20';
@@ -553,7 +554,14 @@ test('processDue 환자 보냄은 보호자 p: 와 k: 를 건드리지 않는다
   assert.deepEqual(Object.keys(day.patientArmed), ['14:30']);
   assert.equal(sentTo(ctx, patientEndpoint).length, 1);
   assert.equal(sentTo(ctx, guardianEndpoint).length, 1);
-  assert.equal(JSON.parse(sentTo(ctx, guardianEndpoint)[0].payload).tag, 'sh-watch-2026-11-20-14:30');
+  // 보호자 tag 끝에는 보호자 구독 id 를 줄인 8자가 붙고, 환자 마감 알림 tag 에는 환자 구독 id 가 있어도 붙지 않는다
+  const guardianSub = await readSub(ctx, watchKey);
+  const patientSub = await readSub(ctx, watchKey, { role: PATIENT });
+  assert.notEqual(patientSub.subId, guardianSub.subId);
+  assert.equal(
+    JSON.parse(sentTo(ctx, guardianEndpoint)[0].payload).tag,
+    `sh-watch-2026-11-20-14:30-${watchTagPart(guardianSub.subId)}`,
+  );
   assert.equal(JSON.parse(sentTo(ctx, patientEndpoint)[0].payload).tag, 'sh-back-2026-11-20-14:30');
 });
 

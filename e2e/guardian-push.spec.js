@@ -713,7 +713,7 @@ test.describe('서버 알림 보호자 쪽: 서비스 워커 푸시 수신', () 
   // 기본 헤드리스 셸은 알림 권한을 줘도 Notification.permission 이 denied 라 showNotification 이 실패한다(실측).
   // 새 헤드리스 크롬(channel 'chromium')은 권한이 붙고 ServiceWorker.deliverPushMessage 로 받은 푸시가 알림이 된다.
   // channel 은 describe 안에서 바꿀 수 없어(작업자를 새로 띄운다) 이 시험만 새 헤드리스 크롬을 따로 띄우고 같은 감시를 건다.
-  test('CDP 로 보낸 푸시가 tag 와 함께 알림 하나로 뜬다', async ({ playwright }) => {
+  test('CDP 로 보낸 푸시가 tag 와 함께 알림 하나로 뜨고, 구분 값이 다른 tag 는 따로 남는다', async ({ playwright }) => {
     const { baseURL, viewport, locale, timezoneId } = test.info().project.use;
     const origin = new URL(baseURL).origin;
     const browser = await playwright.chromium.launch({ channel: 'chromium' });
@@ -752,6 +752,28 @@ test.describe('서버 알림 보호자 쪽: 서비스 워커 푸시 수신', () 
       const secondBody = '18:00 복귀 마감 다시 알림';
       await send(secondBody);
       await expect.poll(notifications).toEqual([{ title, body: secondBody, tag, data: { url: '/g' } }]);
+
+      // 서버가 구독 id 를 줄여 붙인 구분 값 tag(src/guardian/watchTag.js): 구분 값이 다르면(한 기기에서 구독한 다른 환자) 따로 남고,
+      // 같으면 그 줄만 바꾼다. 구분 값 없는 옛 모양 알림도 그대로 남는다
+      const tagA = `${tag}-148b919b`;
+      const tagB = `${tag}-1c7e2345`;
+      const sendTagged = (body, tagged) =>
+        cdp.send('ServiceWorker.deliverPushMessage', { origin, registrationId, data: JSON.stringify({ title, body, url: '/g', tag: tagged }) });
+      const byTag = async () => (await notifications()).sort((a, b) => a.tag.localeCompare(b.tag));
+      const data = { url: '/g' };
+      await sendTagged('A 마감 지남', tagA);
+      await sendTagged('B 마감 지남', tagB);
+      await expect.poll(byTag).toEqual([
+        { title, body: secondBody, tag, data },
+        { title, body: 'A 마감 지남', tag: tagA, data },
+        { title, body: 'B 마감 지남', tag: tagB, data },
+      ]);
+      await sendTagged('A 복귀 확인', tagA);
+      await expect.poll(byTag).toEqual([
+        { title, body: secondBody, tag, data },
+        { title, body: 'A 복귀 확인', tag: tagA, data },
+        { title, body: 'B 마감 지남', tag: tagB, data },
+      ]);
       await expectClean(page, urls, idsOf(stub, [watchId]));
       expectGuardClean(guard, '새 헤드리스 크롬: ');
     } finally {

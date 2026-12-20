@@ -97,8 +97,15 @@ ADR-0012(`docs/decisions/0012-server-minimal-storage-guardian-push.md`)의 서�
   `clearArmedAndReadSubExists`). 이유가 사라졌으면 `retry: true`로 다시 부르게 한다. 구독(`writeSub` 뒤 `armPending`),
   함께 있음 끄기(`m` 지운 뒤 `armPending`), 마감 올리기(`replaceDays` 뒤 `armPending`)는 **먼저 쓰고 나중에 다시 건다.** 이 순서를
   바꾸면 둘 다 상대를 못 보고 마감 하나가 조용히 사라진다.
+- **보호자 마감 푸시의 `tag`는 `src/guardian/watchTag.js`로만 만든다.** 마감 지남과 복귀 확인의 `tag`는
+  `sh-watch-<날짜>-<HH:MM>-<구분 값>`이고, 구분 값은 보낼 때 읽은 그 지켜보기 보호자 구독의 `subId`를 줄인 8자 16진수다(`notify.js`가
+  `text.js`의 `pushPayload`에 `subId`를 넘긴다). 보호자 기기 알림(`lib/notify/`)이 같은 함수로 같은 태그를 만들어 알림 칸에서 한 줄이
+  되므로, `text.js`에 태그 문자열을 따로 조립하지 않는다. `subId` 원문은 본문에 싣지 않는다. `subId`가 없거나 형식이 틀려도 문구를
+  버리지 않고 구분 값 없는 옛 모양으로 보낸다. 기기 바뀜(`sh-watch-device`)과 환자 마감 알림(`sh-back-`)에는 붙이지 않는다. 태그
+  모양을 바꾸면 서비스 워커의 `PUSH_TAG_RE`(`public/sw.js`)도 함께 바꾼다. 다시 구독하면 `subId`가 새로 만들어져 구분 값도 바뀐다
+  (`docs/engineering-notes.md` '보호자 마감 태그의 구분 값은 구독 id를 따른다').
 - **기록·예외 메시지·오류 응답에 넣지 않는 것**: `watchId`, 저장 키(`watchKey`), `ownerHash`, `subId`, `writeToken`, 계정 키,
-  endpoint 주소와 호스트, 날짜, 시각, 언어, 푸시 서비스 응답 원문, 저장소 주소와 토큰, 예약 메시지 id, IP, User-Agent.
+  endpoint 주소와 호스트, 날짜, 시각, 언어, 푸시 `tag`와 그 구분 값, 푸시 서비스 응답 원문, 저장소 주소와 토큰, 예약 메시지 id, IP, User-Agent.
   성공 응답은 계약 표의 키만 담는다(`subId`, 상태 조회의 `date`·`confirmed`, 등록의 `expiresOn`은 계약에 있는 값이다).
   기록은 `log.js`의 `buildWatchLogEntry`가 만든 필드만 나간다. 받은 객체를 펼쳐 쓰지 않는다. 잡은 예외의 메시지와 속성은 읽지 않는다.
 - **찾지 못한 경우는 모두 같은 404다.** 모르는 id, 만료, 틀린 토큰, 남의 id, 틀린 `subId`가 바이트까지 같은 응답을 받는다.
@@ -129,7 +136,7 @@ ADR-0012(`docs/decisions/0012-server-minimal-storage-guardian-push.md`)의 서�
   읽지 않는다. 예약 처리 경로는 서명 검증 때문에 인증 전에 본문을 읽으므로, 끝까지 읽으면 인증 없는 큰 본문이 메모리를 쓴다.
   `raw`는 받은 바이트를 그대로 푼 문자열이다(잘못된 UTF-8은 400, BOM도 떼지 않는다).
 - 서버 코드는 i18n을 직접 가져오지 않는다. 예외는 문구 모듈 `text.js` 하나다(`test/i18n-languages.test.js`의 허용 목록).
-  `context.js`는 검수 스위치(`reviewed`)를 넣지 않는다.
+  `context.js`는 검수 스위치(`reviewed`)를 넣지 않는다. `text.js`는 알림 칸 태그 조립(`src/guardian/watchTag.js`, 순수 모듈)도 가져온다.
 - '안전합니다'라고 쓰지 않는다. 마감 지남 문구는 '확인이 없다'는 사실만 쓴다. 환자 마감 알림 문구는 마감 시각(`{time}`)과
   '돌아왔어요'를 누르라는 안내만 쓴다.
 
@@ -170,3 +177,6 @@ ADR-0012(`docs/decisions/0012-server-minimal-storage-guardian-push.md`)의 서�
   저장된 `subId`가 같을 때만 지우는지는 `test/watch-records.test.js`가 본다.
 - 적대적 endpoint(호스트 뒤에 붙인 도메인, 경로에 넣은 호스트, `@` 뒤 호스트, IP, 다른 포트, `http:`)와 16KB를 넘는 본문,
   `__proto__` 키를 넣어 본다.
+- 보호자 마감 `tag`의 구분 값은 `test/watch-outbound.test.js`가 고정한다(같은 구독이면 마감 지남과 복귀 확인이 같고, 한 기기에서 구독한
+  두 지켜보기는 다르고, 다시 구독하면 달라진다. 구분 값과 `subId`가 결과·Topic·예약 본문에 없다). 서비스 워커와는
+  `test/pwa-sw.test.js`, 보호자 기기 알림과는 `test/watch-client-seam.test.js`가 실제 출력으로 잇는다.

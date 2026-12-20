@@ -25,6 +25,7 @@ import { KvError } from '../lib/server/watch/kv.js';
 import { ownerHashOf, watchKeyOf } from '../lib/server/watch/keys.js';
 import { SUB_ROLE, readDay, readSub, readWatch } from '../lib/server/watch/records.js';
 import { MAX_BODY_BYTES } from '../lib/server/watch/requests.js';
+import { watchTagPart } from '../src/guardian/watchTag.js';
 import { SESSION_SECRET } from './itinerary-fixtures.js';
 import { IDS, SECRET, streamedBody, subscriptionFixture, testCtx } from './watch-fixtures.js';
 
@@ -1345,8 +1346,11 @@ describe('기록과 계약', () => {
 
   test('기록: 어느 경로의 기록에도 watchId·토큰·subId·endpoint·날짜·시각·계정 키가 없다', async () => {
     const lines = captureLogs();
-    const { subId, subscription, patient, guardian } = await tour();
+    const { ctx, subId, subscription, patient, guardian } = await tour();
     const logs = logsOf(lines());
+    // 마감 지남 푸시의 tag 에는 구독 id 를 줄인 구분 값이 붙어 나갔다. 그 값도 tag 도 기록에는 없어야 한다
+    const overdue = ctx.push.sent.map((sent) => JSON.parse(sent.payload)).find((payload) => payload.url === '/g' && payload.tag !== 'sh-watch-device');
+    assert.equal(overdue.tag, `sh-watch-${TODAY}-14:30-${watchTagPart(subId)}`);
     // 처리기를 부른 만큼 한 줄씩
     assert.equal(logs.length, 19);
     const routes = new Set(logs.map((l) => l.route));
@@ -1367,6 +1371,8 @@ describe('기록과 계약', () => {
       UNKNOWN_WATCH_ID,
       IDS.writeToken,
       subId,
+      watchTagPart(subId),
+      'sh-watch',
       subscription.endpoint,
       subscription.p256dh,
       subscription.auth,

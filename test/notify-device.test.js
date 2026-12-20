@@ -9,19 +9,19 @@ import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { readFileSync } from 'node:fs';
+import * as deviceModule from '../lib/notify/device.js';
 import {
   backNotificationTag,
   deliverToDevice,
-  mayShareWatchTag,
   NOTIFICATION_CLICK_PATHS,
   notificationClickPath,
   notificationOpenUrl,
   notificationTagOf,
   TAG_CHECK_TIMEOUT_MS,
-  watchNotificationTag,
 } from '../lib/notify/device.js';
 import { NOTIFY_KIND, planNotifications } from '../lib/notify/schedule.js';
 import { PUSH_KIND, pushPayload } from '../lib/server/watch/text.js';
+import { watchNotificationTag, watchTagPart } from '../src/guardian/watchTag.js';
 import { attachSessionUpkeep, createSessionUpkeep } from '../components/pwa/sessionUpkeep.js';
 import { registerServiceWorker } from '../components/pwa/registerServiceWorker.js';
 
@@ -273,7 +273,15 @@ describe('알림 칸의 tag: 서버 푸시와 한 줄 (계획 A-3 다르게 정�
   /** 보호자 사본 하루의 마감들로 만든 예약 항목 (시계는 고정 epoch) */
   const companionItems = (nowTime, ...bys) =>
     planNotifications(null, { nowMs: kst(nowTime), companionDay: { date: DATE, patientReturn: bys.map((by) => ({ by })) } });
+  /** 구분 값 없는 옛 모양 tag: 구독 기록이 없는 기기(운영 스위치가 꺼진 지금의 모든 기기)가 쓴다 */
   const TAG_1800 = `sh-watch-${DATE}-18:00`;
+  /** 이 계정 구독 기록의 구독 id 와 그 구분 값. 실행기(runtime.js)가 낼 때 계산해 넘긴다 */
+  const SUB_A = 'A'.repeat(22);
+  const SUB_B = 'B'.repeat(22);
+  const PART_A = watchTagPart(SUB_A);
+  const PART_B = watchTagPart(SUB_B);
+  const TAG_1800_A = `${TAG_1800}-${PART_A}`;
+  const TAG_1800_B = `${TAG_1800}-${PART_B}`;
 
   test('notificationTagOf: 보호자 마감 지남은 sh-watch-<날짜>-<HH:MM>, 23:55 마감은 그날 날짜, 다른 종류는 item.id', () => {
     const prevTz = process.env.TZ;
@@ -299,41 +307,77 @@ describe('알림 칸의 tag: 서버 푸시와 한 줄 (계획 A-3 다르게 정�
     const [item] = companionItems('06:00', '18:00');
     for (const broken of [{ ...item, at: 'not-a-date' }, { ...item, at: undefined }, { ...item, time: '25:00' }]) {
       assert.equal(notificationTagOf(broken), item.id);
+      assert.equal(notificationTagOf(broken, { watchTagPart: PART_A }), item.id);
     }
   });
 
-  test('watchNotificationTag 는 서버 pushPayload 의 tag 와 같다', () => {
+  test('notificationTagOf: 구분 값(watchTagPart)을 주면 보호자 마감 지남의 tag 끝에 붙고, 형식이 틀리면 옛 모양이다', () => {
+    const [item] = companionItems('06:00', '18:00');
+    assert.equal(PART_A, '148b919b');
+    assert.equal(notificationTagOf(item, { watchTagPart: PART_A }), `sh-watch-${DATE}-18:00-148b919b`);
+    assert.equal(notificationTagOf(item, { watchTagPart: PART_B }), TAG_1800_B);
+    for (const part of [undefined, null, '', '148b919', '148b919b0', '148B919B', 'zzzzzzzz', 148, true, SUB_A]) {
+      assert.equal(notificationTagOf(item, { watchTagPart: part }), TAG_1800, JSON.stringify(part));
+    }
+    for (const options of [undefined, null, {}, 0, 1, 'x']) assert.equal(notificationTagOf(item, options), TAG_1800, JSON.stringify(options));
+    // 구분 값은 보호자 마감 지남에만 붙는다: 환자 마감 지남은 sh-back, 그 밖은 예약 id 그대로다
+    for (const patientItem of ITEMS) {
+      assert.equal(notificationTagOf(patientItem, { watchTagPart: PART_A }), notificationTagOf(patientItem), patientItem.kind);
+      assert.ok(!notificationTagOf(patientItem, { watchTagPart: PART_A }).includes(PART_A), patientItem.kind);
+    }
+  });
+
+  test('기기 tag 는 같은 구독 id 로 만든 서버 pushPayload 의 tag 와 같다(구분 값이 있을 때와 없을 때)', () => {
+    // 서버와 기기의 이음매: 실제 pushPayload 가 만든 tag 를 예약 항목에서 만든 기기 tag 와 견준다.
+    // 서버는 구독의 subId 를 받고(lib/server/watch/notify.js), 기기는 실행기가 구독 기록의 subId 를 줄여 넘긴다
+    const companionItemAt = (date, time) =>
+      planNotifications(null, {
+        nowMs: Date.parse(`${date}T00:00:00+09:00`),
+        companionDay: { date, patientReturn: [{ by: time }] },
+      })[0];
     for (const [date, time] of [
       [DATE, '18:00'],
       [DATE, '23:55'],
       ['2026-12-31', '00:05'],
     ]) {
+      const item = companionItemAt(date, time);
+      assert.equal(item.kind, NOTIFY_KIND.COMPANION_RETURN_PASSED);
       for (const kind of [PUSH_KIND.OVERDUE, PUSH_KIND.CONFIRMED]) {
         for (const lang of ['ko', 'en', 'ja', 'zh']) {
-          const serverTag = JSON.parse(pushPayload(kind, { date, time, lang })).tag;
-          assert.equal(watchNotificationTag(date, time), serverTag, `${kind} ${date} ${time} ${lang}`);
+          const where = `${kind} ${date} ${time} ${lang}`;
+          for (const subId of [SUB_A, SUB_B, 'SUBidFixture_0123-abcd']) {
+            const serverTag = JSON.parse(pushPayload(kind, { date, time, lang, subId })).tag;
+            assert.match(serverTag, /-[0-9a-f]{8}$/, where);
+            assert.equal(notificationTagOf(item, { watchTagPart: watchTagPart(subId) }), serverTag, where);
+            assert.equal(watchNotificationTag(date, time, watchTagPart(subId)), serverTag, where);
+          }
+          // 구독 id 가 없는 쪽끼리도 같다(옛 모양)
+          const plain = JSON.parse(pushPayload(kind, { date, time, lang })).tag;
+          assert.equal(notificationTagOf(item), plain, where);
+          assert.equal(watchNotificationTag(date, time), plain, where);
         }
       }
+      // 구독 id 가 서로 다르면 기기 tag 와 서버 tag 가 다르다(기기 기록이 서버와 어긋난 동안은 두 줄이 된다)
+      const moved = JSON.parse(pushPayload(PUSH_KIND.OVERDUE, { date, time, lang: 'ko', subId: SUB_B })).tag;
+      assert.notEqual(notificationTagOf(item, { watchTagPart: PART_A }), moved);
+      assert.notEqual(notificationTagOf(item), moved);
     }
-    // 예약 항목에서 만든 tag 도 같은 마감의 서버 tag 와 같다
-    const [item] = companionItems('06:00', '18:00');
-    assert.equal(notificationTagOf(item), JSON.parse(pushPayload(PUSH_KIND.OVERDUE, { date: DATE, time: '18:00', lang: 'ko' })).tag);
   });
 
-  /** 서버 푸시와 같은 tag 를 쓰도록 실행기가 정한 경우(sharedWatchTag)의 기기 알림 환경 */
-  const sharedEnv = (registration, NotificationImpl) => ({
+  /** 기기 알림 환경. 구분 값을 넘기지 않으면 구독 기록이 없는 기기다(옛 모양 tag) */
+  const deviceEnv = (registration, NotificationImpl, extra = {}) => ({
     store: fakeStore(),
     nav: fakeNav({ registration }),
     NotificationImpl,
-    sharedWatchTag: true,
+    ...extra,
   });
 
   test('같은 tag 알림이 떠 있으면 기기 알림을 내지 않는다(서비스 워커 경로)', async () => {
     const [item] = companionItems('06:00', '18:00');
-    // 18:10 에 온 서버 푸시가 알림 칸에 떠 있다
+    // 같은 마감의 옛 모양 tag 알림이 알림 칸에 떠 있다(구독 기록이 없는 기기)
     const reg = fakeRegistration({ displayed: [{ tag: TAG_1800 }] });
     const { FakeNotification, made } = fakeNotification();
-    const ok = await deliverToDevice(item, sharedEnv(reg, FakeNotification));
+    const ok = await deliverToDevice(item, deviceEnv(reg, FakeNotification));
     assert.equal(ok, false);
     assert.deepEqual(reg.asked, [{ tag: TAG_1800 }]);
     assert.equal(reg.shown.length, 0, '보던 알림을 덮어 다시 울리지 않는다');
@@ -342,7 +386,7 @@ describe('알림 칸의 tag: 서버 푸시와 한 줄 (계획 A-3 다르게 정�
     // 다른 마감과 기기 바뀜 알림만 떠 있으면 낸다
     const other = fakeRegistration({ displayed: [{ tag: `sh-watch-${DATE}-17:00` }, { tag: 'sh-watch-device' }] });
     const b = fakeNotification();
-    assert.equal(await deliverToDevice(item, sharedEnv(other, b.FakeNotification)), true);
+    assert.equal(await deliverToDevice(item, deviceEnv(other, b.FakeNotification)), true);
     assert.equal(other.shown.length, 1);
     assert.equal(other.shown[0].options.tag, TAG_1800);
     assert.deepEqual(other.shown[0].options.data, { url: '/g' });
@@ -365,7 +409,7 @@ describe('알림 칸의 tag: 서버 푸시와 한 줄 (계획 A-3 다르게 정�
       const reg = fakeRegistration();
       if (getNotifications) reg.getNotifications = getNotifications;
       const { FakeNotification, made } = fakeNotification();
-      const ok = await deliverToDevice(item, sharedEnv(reg, FakeNotification));
+      const ok = await deliverToDevice(item, deviceEnv(reg, FakeNotification));
       assert.equal(ok, true, name);
       assert.equal(reg.shown.length, 1, name);
       assert.equal(reg.shown[0].options.tag, TAG_1800, name);
@@ -382,65 +426,135 @@ describe('알림 칸의 tag: 서버 푸시와 한 줄 (계획 A-3 다르게 정�
       return [{ tag: `sh-watch-${DATE}-17:00` }, { tag: 'sh-watch-device' }, { tag: `${TAG_1800}x` }];
     };
     const { FakeNotification } = fakeNotification();
-    assert.equal(await deliverToDevice(item, sharedEnv(reg, FakeNotification)), true);
+    assert.equal(await deliverToDevice(item, deviceEnv(reg, FakeNotification)), true);
     assert.deepEqual(asked, [{ tag: TAG_1800 }]);
     assert.equal(reg.shown.length, 1);
     assert.equal(reg.shown[0].options.tag, TAG_1800);
   });
 
-  test('환자 알림은 sharedWatchTag 와 무관하게 예약 id tag 로 내고, 그 tag 가 떠 있을 때만 내지 않는다', async () => {
+  test('환자 알림은 구분 값(watchTagPart)과 무관하게 예약 id tag 로 내고, 그 tag 가 떠 있을 때만 내지 않는다', async () => {
     // 환자 알림의 tag 는 예약 id 라 같은 tag 는 같은 알림(같은 날·종류·시각·시점)뿐이다. 내지 않아도 알림 칸의 내용은 같다
     const item = ITEMS.find((i) => i.kind === NOTIFY_KIND.RETURN);
     assert.ok(item);
-    for (const sharedWatchTag of [undefined, false, true]) {
+    for (const part of [undefined, null, PART_A]) {
       const env = (registration) => ({
         store: fakeStore(),
         nav: fakeNav({ registration }),
         NotificationImpl: fakeNotification().FakeNotification,
-        sharedWatchTag,
+        watchTagPart: part,
       });
       const same = fakeRegistration({ displayed: [{ tag: item.id }] });
-      assert.equal(await deliverToDevice(item, env(same)), false, String(sharedWatchTag));
-      assert.deepEqual(same.asked, [{ tag: item.id }], String(sharedWatchTag));
-      assert.equal(same.shown.length, 0, String(sharedWatchTag));
-      // 다른 예약 id 나 같은 시각의 지켜보기 tag 가 떠 있으면 낸다
+      assert.equal(await deliverToDevice(item, env(same)), false, String(part));
+      assert.deepEqual(same.asked, [{ tag: item.id }], String(part));
+      assert.equal(same.shown.length, 0, String(part));
+      // 다른 예약 id 나 같은 시각의 지켜보기 tag(옛 모양, 구분 값 붙은 것)가 떠 있으면 낸다
       const others = ITEMS.filter((i) => i.id !== item.id).map((i) => ({ tag: i.id }));
-      const other = fakeRegistration({ displayed: [...others, { tag: watchNotificationTag(DATE, item.time) }] });
-      assert.equal(await deliverToDevice(item, env(other)), true, String(sharedWatchTag));
-      assert.equal(other.shown.length, 1, String(sharedWatchTag));
-      assert.equal(other.shown[0].options.tag, item.id, String(sharedWatchTag));
+      const other = fakeRegistration({
+        displayed: [...others, { tag: watchNotificationTag(DATE, item.time) }, { tag: watchNotificationTag(DATE, item.time, PART_A) }],
+      });
+      assert.equal(await deliverToDevice(item, env(other)), true, String(part));
+      assert.equal(other.shown.length, 1, String(part));
+      assert.equal(other.shown[0].options.tag, item.id, String(part));
     }
   });
 
-  test('sharedWatchTag 를 넘기지 않거나 거짓이면 보호자 마감 지남을 예약 id tag 로 내고 떠 있는지 묻지 않는다', async () => {
+  test('구분 값을 넘기지 않거나 형식이 틀리면 보호자 마감 지남을 옛 모양 tag 로 내고 떠 있는지 묻는다(운영 스위치가 꺼진 지금의 동작)', async () => {
+    // 운영에는 구독 기록이 없어 실행기가 늘 구분 값 null 을 넘긴다. 그때의 tag 문자열과 떠 있는지 묻기가 예전과 같아야 한다
     const [item] = companionItems('06:00', '18:00');
+    assert.equal(TAG_1800, 'sh-watch-2026-09-20-18:00');
     assert.notEqual(item.id, TAG_1800);
-    for (const sharedWatchTag of [undefined, false, 'yes', 1]) {
-      // 다른 환자의 서버 푸시(같은 마감 tag)와 이 알림의 예약 id tag 가 모두 떠 있어도 낸다
-      const reg = fakeRegistration({ displayed: [{ tag: TAG_1800 }, { tag: item.id }] });
-      const { FakeNotification, made } = fakeNotification();
-      const env = { store: fakeStore(), nav: fakeNav({ registration: reg }), NotificationImpl: FakeNotification };
-      if (sharedWatchTag !== undefined) env.sharedWatchTag = sharedWatchTag;
-      assert.equal(await deliverToDevice(item, env), true, String(sharedWatchTag));
-      assert.deepEqual(reg.asked, [], String(sharedWatchTag));
-      assert.equal(reg.shown.length, 1, String(sharedWatchTag));
-      assert.equal(reg.shown[0].options.tag, item.id, `${sharedWatchTag}: 서버 푸시의 tag 를 갈아 끼우지 않는다`);
-      assert.deepEqual(reg.shown[0].options.data, { url: '/g' }, String(sharedWatchTag));
-      assert.equal(made.length, 0, String(sharedWatchTag));
+    for (const part of [undefined, null, '', 'yes', 1, true, '148b919', '148B919B', SUB_A]) {
+      // 떠 있지 않으면 옛 모양 tag 로 낸다. 예약 id tag 로 내지 않는다
+      const empty = fakeRegistration({ displayed: [{ tag: item.id }, { tag: `sh-watch-${DATE}-17:00` }] });
+      const a = fakeNotification();
+      const env = { store: fakeStore(), nav: fakeNav({ registration: empty }), NotificationImpl: a.FakeNotification };
+      if (part !== undefined) env.watchTagPart = part;
+      assert.equal(await deliverToDevice(item, env), true, String(part));
+      assert.deepEqual(empty.asked, [{ tag: TAG_1800 }], String(part));
+      assert.equal(empty.shown.length, 1, String(part));
+      assert.equal(empty.shown[0].options.tag, TAG_1800, String(part));
+      assert.deepEqual(empty.shown[0].options.data, { url: '/g' }, String(part));
+      assert.deepEqual(Object.keys(empty.shown[0].options).sort(), ['body', 'data', 'icon', 'lang', 'tag'], String(part));
+      assert.equal(a.made.length, 0, String(part));
+      // 같은 옛 모양 tag 가 떠 있으면 내지 않는다
+      const same = fakeRegistration({ displayed: [{ tag: TAG_1800 }] });
+      const b = fakeNotification();
+      const sameEnv = { store: fakeStore(), nav: fakeNav({ registration: same }), NotificationImpl: b.FakeNotification };
+      if (part !== undefined) sameEnv.watchTagPart = part;
+      assert.equal(await deliverToDevice(item, sameEnv), false, String(part));
+      assert.deepEqual(same.asked, [{ tag: TAG_1800 }], String(part));
+      assert.equal(same.shown.length + b.made.length, 0, String(part));
     }
     // 서비스 워커가 없어 생성자로 낼 때도 같은 tag 를 쓴다
+    const c = fakeNotification();
+    assert.equal(await deliverToDevice(item, { store: fakeStore(), nav: fakeNav({ registration: null }), NotificationImpl: c.FakeNotification }), true);
+    assert.equal(c.made[0].options.tag, TAG_1800);
+    const d = fakeNotification();
+    assert.equal(await deliverToDevice(item, deviceEnv(null, d.FakeNotification, { watchTagPart: PART_A })), true);
+    assert.equal(d.made[0].options.tag, TAG_1800_A);
+  });
+
+  test('구분 값을 주면 그 tag 로 내고, 같은 tag 가 떠 있으면 내지 않는다. 다른 구분 값이나 옛 모양의 같은 마감 알림이 떠 있으면 낸다', async () => {
+    const [item] = companionItems('06:00', '18:00');
+    const env = (registration, NotificationImpl) => deviceEnv(registration, NotificationImpl, { watchTagPart: PART_A });
+
+    // 같은 환자의 서버 푸시(같은 구독 id 로 만든 tag)가 떠 있다: 다시 울리지 않는다
+    const serverTag = JSON.parse(pushPayload(PUSH_KIND.OVERDUE, { date: DATE, time: '18:00', lang: 'ko', subId: SUB_A })).tag;
+    assert.equal(serverTag, TAG_1800_A);
+    const same = fakeRegistration({ displayed: [{ tag: serverTag }] });
     const a = fakeNotification();
-    assert.equal(await deliverToDevice(item, { store: fakeStore(), nav: fakeNav({ registration: null }), NotificationImpl: a.FakeNotification }), true);
-    assert.equal(a.made[0].options.tag, item.id);
+    assert.equal(await deliverToDevice(item, env(same, a.FakeNotification)), false);
+    assert.deepEqual(same.asked, [{ tag: TAG_1800_A }]);
+    assert.equal(same.shown.length + a.made.length, 0);
+
+    // 다른 환자의 같은 분 마감 푸시(다른 구분 값), 옛 모양 tag, 예약 id, 다른 마감만 떠 있다: 건너뛰지 않고 자기 tag 로 낸다
+    const otherTag = JSON.parse(pushPayload(PUSH_KIND.CONFIRMED, { date: DATE, time: '18:00', lang: 'ko', subId: SUB_B })).tag;
+    assert.equal(otherTag, TAG_1800_B);
+    const others = fakeRegistration({
+      displayed: [{ tag: otherTag }, { tag: TAG_1800 }, { tag: item.id }, { tag: `sh-watch-${DATE}-17:00-${PART_A}` }, { tag: 'sh-watch-device' }],
+    });
     const b = fakeNotification();
-    assert.equal(await deliverToDevice(item, sharedEnv(null, b.FakeNotification)), true);
-    assert.equal(b.made[0].options.tag, TAG_1800);
+    assert.equal(await deliverToDevice(item, env(others, b.FakeNotification)), true);
+    assert.deepEqual(others.asked, [{ tag: TAG_1800_A }]);
+    assert.equal(others.shown.length, 1);
+    assert.equal(others.shown[0].options.tag, TAG_1800_A, '다른 환자의 푸시 줄을 갈아 끼우지 않는다');
+    assert.deepEqual(others.shown[0].options.data, { url: '/g' });
+    assert.equal(b.made.length, 0);
+    // 알림에 실리는 값은 그대로 허용 목록뿐이고 구독 id 원문은 없다
+    assert.deepEqual(Object.keys(others.shown[0].options).sort(), ['body', 'data', 'icon', 'lang', 'tag']);
+    assert.ok(!JSON.stringify(others.shown[0]).includes(SUB_A));
+
+    // 구분 값이 없는 기기(구독 기록 없음)는 구분 값 붙은 푸시가 떠 있어도 건너뛰지 않는다(옛 모양 tag 와 겹치지 않는다)
+    const tailed = fakeRegistration({ displayed: [{ tag: TAG_1800_A }, { tag: TAG_1800_B }] });
+    const c = fakeNotification();
+    assert.equal(await deliverToDevice(item, deviceEnv(tailed, c.FakeNotification)), true);
+    assert.deepEqual(tailed.asked, [{ tag: TAG_1800 }]);
+    assert.equal(tailed.shown[0].options.tag, TAG_1800);
+  });
+
+  test('지운 경로: sharedWatchTag 는 쓰이지 않고 mayShareWatchTag 는 없다', async () => {
+    // 예전에는 실행기가 사본을 견주어(mayShareWatchTag) 서버 푸시와 같은 tag 를 쓸지 정했다. 이제 tag 가 구독마다 달라 그 판단이 없다
+    assert.equal('mayShareWatchTag' in deviceModule, false);
+    const [item] = companionItems('06:00', '18:00');
+    for (const sharedWatchTag of [true, false]) {
+      const reg = fakeRegistration({ displayed: [] });
+      const env = { ...deviceEnv(reg, fakeNotification().FakeNotification), sharedWatchTag };
+      assert.equal(await deliverToDevice(item, env), true, String(sharedWatchTag));
+      assert.equal(reg.shown[0].options.tag, TAG_1800, String(sharedWatchTag));
+      assert.deepEqual(reg.asked, [{ tag: TAG_1800 }], String(sharedWatchTag));
+    }
+    for (const file of ['../lib/notify/device.js', '../lib/notify/runtime.js', '../lib/notify/client.js']) {
+      const source = readFileSync(new URL(file, import.meta.url), 'utf8');
+      for (const gone of ['mayShareWatchTag', 'sharedWatchTag', 'copyHasWatchTag', 'copyWatchId']) {
+        assert.ok(!source.includes(gone), `${file}: ${gone}`);
+      }
+    }
   });
 
   test('getNotifications 가 시간 한도 안에 답하지 않으면 떠 있지 않은 것으로 보고 내고, 타이머는 어느 쪽이든 지운다', async () => {
     assert.equal(TAG_CHECK_TIMEOUT_MS, 1000);
     const [item] = companionItems('06:00', '18:00');
-    const env = (registration, timers) => ({ ...sharedEnv(registration, fakeNotification().FakeNotification), timers });
+    const env = (registration, timers) => ({ ...deviceEnv(registration, fakeNotification().FakeNotification), timers });
 
     // 끝나지 않는 답: 한도까지 기다렸다가 낸다
     const timers = fakeTimers();
@@ -472,58 +586,6 @@ describe('알림 칸의 tag: 서버 푸시와 한 줄 (계획 A-3 다르게 정�
       assert.equal(t.pending.size, 0, name);
       assert.equal(t.cleared.length, 1, name);
     }
-  });
-
-  test('mayShareWatchTag: 예약을 만든 사본과 다른 watchId 의 사본에 같은 날짜·시각 마감이 있을 때만 공유 tag 를 쓰지 않는다', () => {
-    const [item] = companionItems('06:00', '18:00');
-    const W_A = 'A'.repeat(22);
-    const W_B = 'B'.repeat(22);
-    const copy = (bys, watchId = null, date = DATE) => ({
-      snapshot: { days: [{ date, patientReturn: bys.map((by) => ({ by })) }], ...(watchId ? { watchId } : {}) },
-    });
-    // 검토 요청의 네 경우 (copies 는 readGuardianCopies 처럼 가장 최근 사본, 곧 출처가 앞이다)
-    assert.equal(mayShareWatchTag(item, [copy(['18:00'], W_A), copy(['18:00'])], W_A), true, '출처 W_A, 다른 사본 watchId 없음');
-    assert.equal(mayShareWatchTag(item, [copy(['18:00'], W_A), copy(['18:00'], W_B)], W_A), false, '출처 W_A, 다른 사본 W_B');
-    assert.equal(mayShareWatchTag(item, [copy(['18:00']), copy(['18:00'], W_B)], null), false, '출처 watchId 없음, 다른 사본 W_B');
-    assert.equal(mayShareWatchTag(item, [copy(['18:00'], W_A), copy(['18:00'], W_A)], W_A), true, '두 사본 모두 W_A');
-    // 순서와 무관하다: 판단은 출처 watchId 로 하지 사본 순서로 하지 않는다
-    assert.equal(mayShareWatchTag(item, [copy(['18:00'], W_B), copy(['18:00'], W_A)], W_A), false);
-    assert.equal(mayShareWatchTag(item, [copy(['18:00']), copy(['18:00'], W_A)], W_A), true);
-    // 출처 사본만 있거나 사본이 없으면(출처가 지워졌어도) 공유 tag 를 쓴다
-    assert.equal(mayShareWatchTag(item, [copy(['18:00'], W_A)], W_A), true);
-    assert.equal(mayShareWatchTag(item, [copy(['18:00'])], null), true);
-    assert.equal(mayShareWatchTag(item, [copy(['18:00']), copy(['18:00'])], null), true, 'watchId 없는 사본은 푸시를 보낼 수 없다');
-    assert.equal(mayShareWatchTag(item, [], W_A), true);
-    assert.equal(mayShareWatchTag(item, undefined), true);
-    // 출처 watchId 를 주지 않으면 watchId 를 가진 모든 사본이 다른 환자다
-    assert.equal(mayShareWatchTag(item, [copy(['18:00'], W_A)]), false);
-    for (const empty of [undefined, null, '', 0]) {
-      assert.equal(mayShareWatchTag(item, [copy(['18:00'], W_A)], empty), false, String(empty));
-    }
-    // 다른 환자 사본의 마감이 다른 시각이거나 다른 날짜면 공유 tag 를 쓴다
-    assert.equal(mayShareWatchTag(item, [copy(['18:00'], W_A), copy(['17:00', '18:30'], W_B)], W_A), true);
-    assert.equal(mayShareWatchTag(item, [copy(['18:00'], W_A), copy(['18:00'], W_B, '2026-09-21')], W_A), true);
-    // 다른 환자 사본이 여러 마감 가운데 하나만 같아도 공유 tag 를 쓰지 않는다
-    assert.equal(mayShareWatchTag(item, [copy(['18:00'], W_A), copy(['12:00', '18:00'], W_B)], W_A), false);
-    assert.equal(mayShareWatchTag(item, [copy(['18:00'], W_A), copy(['18:00'], W_A), copy(['18:00'], W_B)], W_A), false);
-    // 모양이 깨진 사본은 마감이 없는 것으로 본다(던지지 않는다). 날짜가 문자열이 아니면 문자열로 바뀌어 같아 보여도 세지 않는다
-    const broken = [
-      null,
-      {},
-      { snapshot: null },
-      { snapshot: { days: 'x', watchId: W_B } },
-      { snapshot: { days: [{ date: [DATE], patientReturn: [{ by: '18:00' }] }], watchId: W_B } },
-      { snapshot: { days: [{ date: { toString: () => DATE }, patientReturn: [{ by: '18:00' }] }], watchId: W_B } },
-      { snapshot: { days: [null, { date: DATE }, { date: DATE, patientReturn: [null, { by: '25:00' }, { by: 1800 }] }], watchId: W_B } },
-      { snapshot: { days: [{ date: DATE, patientReturn: [{ by: '18:00' }] }], watchId: 42 } },
-      { snapshot: { days: [{ date: DATE, patientReturn: [{ by: '18:00' }] }], watchId: '' } },
-    ];
-    assert.equal(mayShareWatchTag(item, [copy(['18:00'], W_A), ...broken], W_A), true);
-    // 공유 tag 가 없는 항목(환자 알림, 시각을 읽을 수 없는 보호자 항목)은 거짓이다
-    const onlySource = [copy(['12:00', '18:00'], W_A)];
-    for (const patientItem of ITEMS) assert.equal(mayShareWatchTag(patientItem, onlySource, W_A), false, patientItem.kind);
-    assert.equal(mayShareWatchTag({ ...item, at: 'not-a-date' }, onlySource, W_A), false);
-    assert.equal(mayShareWatchTag(null, onlySource, W_A), false);
   });
 });
 
@@ -585,19 +647,24 @@ describe('환자 마감 지남의 tag: 서버 환자 마감 알림과 한 줄 (�
     assert.equal(await deliverToDevice(PASSED, backEnv(null, c.FakeNotification)), true);
     assert.equal(c.made[0].options.tag, BACK_1200);
 
-    // sharedWatchTag 는 환자 마감 지남에 쓰이지 않는다: sharedBackTag 없이 sharedWatchTag 만 참이면 예약 id 태그로 내고 묻지 않는다
+    // 보호자 구분 값(watchTagPart)은 환자 마감 지남에 쓰이지 않는다: sharedBackTag 없이 구분 값만 주면 예약 id 태그로 내고 묻지 않는다
     const watchOnly = fakeRegistration({ displayed: [{ tag: BACK_1200 }] });
     const d = fakeNotification();
-    assert.equal(await deliverToDevice(PASSED, backEnv(watchOnly, d.FakeNotification, { sharedBackTag: false, sharedWatchTag: true })), true);
+    const part = watchTagPart('A'.repeat(22));
+    assert.equal(await deliverToDevice(PASSED, backEnv(watchOnly, d.FakeNotification, { sharedBackTag: false, watchTagPart: part })), true);
     assert.deepEqual(watchOnly.asked, []);
     assert.equal(watchOnly.shown[0].options.tag, PASSED.id);
+    // sharedBackTag 가 참이면 구분 값을 함께 줘도 sh-back 태그에 붙지 않는다
+    const both = fakeRegistration({ displayed: [] });
+    assert.equal(await deliverToDevice(PASSED, backEnv(both, fakeNotification().FakeNotification, { watchTagPart: part })), true);
+    assert.equal(both.shown[0].options.tag, BACK_1200);
 
-    // sharedBackTag 는 다른 종류에 쓰이지 않는다: 보호자 마감 지남은 sharedWatchTag 만, 환자 60·30분 전 알림은 늘 예약 id 다
+    // sharedBackTag 는 다른 종류에 쓰이지 않는다: 보호자 마감 지남은 늘 sh-watch 태그이고, 환자 60·30분 전 알림은 늘 예약 id 다
     const [companion] = planNotifications(null, { nowMs: kst('06:00'), companionDay: { date: DATE, patientReturn: [{ by: '12:00' }] } });
-    const guardianReg = fakeRegistration({ displayed: [{ tag: watchNotificationTag(DATE, '12:00') }, { tag: BACK_1200 }] });
+    const guardianReg = fakeRegistration({ displayed: [{ tag: companion.id }, { tag: BACK_1200 }] });
     assert.equal(await deliverToDevice(companion, backEnv(guardianReg, fakeNotification().FakeNotification)), true);
-    assert.deepEqual(guardianReg.asked, []);
-    assert.equal(guardianReg.shown[0].options.tag, companion.id);
+    assert.deepEqual(guardianReg.asked, [{ tag: watchNotificationTag(DATE, '12:00') }]);
+    assert.equal(guardianReg.shown[0].options.tag, watchNotificationTag(DATE, '12:00'));
     for (const item of ITEMS.filter((i) => i.kind !== NOTIFY_KIND.RETURN_PASSED)) {
       const patientReg = fakeRegistration({ displayed: [{ tag: BACK_1200 }] });
       assert.equal(await deliverToDevice(item, backEnv(patientReg, fakeNotification().FakeNotification)), true, item.kind);

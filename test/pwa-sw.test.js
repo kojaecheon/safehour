@@ -6,6 +6,7 @@
 //   - 오프라인에서 캐시에 없는 화면은 캐시한 셸 화면으로 보낸다.
 //   - 캐시 이름에 판이 붙고, 새 워커가 켜지면 옛 판을 지운다.
 //   - 서버 푸시(ADR-0012)는 어떤 본문에도 알림 하나를 낸다. data 에는 url 하나만 있고 tag 는 형식에 맞을 때만 싣는다.
+//     보호자 마감 tag 는 구분 값(8자 16진수)이 붙은 모양과 옛 모양을 모두 받는다. 서버가 실제로 만든 본문으로 본다.
 //   - 준비 확인 메시지(SAFEHOUR_SW_INFO)에 포트로 판과 push 처리 여부를 답한다.
 
 import { test, describe, beforeEach } from 'node:test';
@@ -16,7 +17,9 @@ import vm from 'node:vm';
 import { messages as notificationMessages } from '../src/i18n/messages/notifications.js';
 import { LANGS } from '../src/i18n/index.js';
 import { NOTIFICATION_ICON } from '../lib/notify/device.js';
+import { newSubId } from '../lib/server/watch/keys.js';
 import { PUSH_KIND, pushPayload } from '../lib/server/watch/text.js';
+import { watchNotificationTag, watchTagPart } from '../src/guardian/watchTag.js';
 
 const SOURCE = readFileSync(new URL('../public/sw.js', import.meta.url), 'utf8');
 const ORIGIN = 'http://localhost:3304';
@@ -569,6 +572,8 @@ describe('서버 푸시', () => {
     // 종류를 나열하지 않고 PUSH_KIND 전체를 돈다(종류가 늘어도 이 시험에서 조용히 빠지지 않게).
     // 보호자 기기로 가는 종류는 sh-watch- tag 에 renotify 를 싣고 /g 를 연다. 환자 마감 알림(PATIENT_REMINDER)은 sh-back- tag 에
     // renotify 를 싣지 않고 /today 를 연다(환자 기기 푸시 계획 정한 값 20)
+    // subId 는 서버가 보낼 때처럼 구독의 것을 넘긴다(lib/server/watch/notify.js). 넘기지 않은 옛 모양도 함께 본다
+    const SUB_ID = 'SUBidFixture_0123-abcd';
     for (const kind of Object.values(PUSH_KIND)) {
       const patient = kind === PUSH_KIND.PATIENT_REMINDER;
       for (const lang of LANGS) {
@@ -576,21 +581,71 @@ describe('서버 푸시', () => {
           { ja: false, zh: false },
           { ja: true, zh: true },
         ]) {
-          const sent = JSON.parse(pushPayload(kind, { date: '2026-11-16', time: '23:55', lang }, reviewed));
-          const note = worker.context.pushNotification(sent);
-          const where = `${kind}/${lang}/${JSON.stringify(reviewed)}`;
-          assert.equal(note.title, sent.title, where);
-          assert.equal(note.options.body, sent.body, where);
-          assert.equal(note.options.tag, sent.tag, where);
-          assert.ok(note.options.tag.startsWith(patient ? 'sh-back-' : 'sh-watch-'), where);
-          if (patient) assert.ok(!('renotify' in note.options), where);
-          else assert.equal(note.options.renotify, true, where);
-          assert.deepEqual({ ...note.options.data }, { url: patient ? '/today' : '/g' }, where);
+          for (const subId of [SUB_ID, undefined]) {
+            const sent = JSON.parse(pushPayload(kind, { date: '2026-11-16', time: '23:55', lang, subId }, reviewed));
+            const note = worker.context.pushNotification(sent);
+            const where = `${kind}/${lang}/${JSON.stringify(reviewed)}/${subId ? '구분 값' : '옛 모양'}`;
+            assert.equal(note.title, sent.title, where);
+            assert.equal(note.options.body, sent.body, where);
+            assert.equal(note.options.tag, sent.tag, where);
+            assert.ok(note.options.tag.startsWith(patient ? 'sh-back-' : 'sh-watch-'), where);
+            if (patient) assert.ok(!('renotify' in note.options), where);
+            else assert.equal(note.options.renotify, true, where);
+            assert.deepEqual({ ...note.options.data }, { url: patient ? '/today' : '/g' }, where);
+          }
         }
       }
     }
     const device = worker.context.pushNotification(JSON.parse(pushPayload(PUSH_KIND.DEVICE_CHANGED, { lang: 'en' })));
     assert.equal(device.options.tag, 'sh-watch-device');
+  });
+
+  test('push: 서버가 구독 id 로 만든 구분 값 tag(sh-watch-<날짜>-<HH:MM>-<8자>)를 그대로 싣고 renotify 가 참이다', async () => {
+    // 서버와 서비스 워커의 이음매: 실제 pushPayload 출력을 실제 sw.js 에 넣는다. 정규식이 어긋나면 tag 없이 떠 알림이 쌓인다
+    const worker = loadWorker();
+    const subId = 'A'.repeat(22);
+    for (const kind of [PUSH_KIND.OVERDUE, PUSH_KIND.CONFIRMED]) {
+      const payload = JSON.parse(pushPayload(kind, { date: '2026-12-13', time: '18:00', lang: 'ko', subId }));
+      assert.equal(payload.tag, 'sh-watch-2026-12-13-18:00-148b919b', kind);
+      const { shown } = await dispatchPush(worker, payload);
+      assert.equal(shown.length, 1, kind);
+      const [{ title, options }] = shown;
+      assert.equal(title, payload.title, kind);
+      assert.equal(options.body, payload.body, kind);
+      assert.equal(options.tag, payload.tag, kind);
+      assert.equal(options.renotify, true, kind);
+      assert.deepEqual(Object.keys(options).sort(), ['body', 'data', 'icon', 'renotify', 'tag'], kind);
+      assert.deepEqual({ ...options.data }, { url: '/g' }, `${kind}: data 에는 url 하나만 둔다(구분 값도 구독 id 도 없다)`);
+    }
+    // 서버가 만드는 구독 id 어느 것으로도 tag 가 실린다(구분 값의 모양이 서비스 워커 정규식과 맞는다)
+    for (let i = 0; i < 100; i += 1) {
+      const id = newSubId();
+      const sent = JSON.parse(pushPayload(PUSH_KIND.OVERDUE, { date: '2026-12-13', time: '23:55', lang: 'en', subId: id }));
+      const note = worker.context.pushNotification(sent);
+      assert.equal(note.options.tag, watchNotificationTag('2026-12-13', '23:55', watchTagPart(id)), id);
+      assert.equal(note.options.renotify, true, id);
+    }
+    // 구분 값이 다른 두 푸시는 tag 가 달라 알림 칸에서 따로 남는다
+    const a = worker.context.pushNotification(JSON.parse(pushPayload(PUSH_KIND.OVERDUE, { date: '2026-12-13', time: '18:00', lang: 'ko', subId })));
+    const b = worker.context.pushNotification(
+      JSON.parse(pushPayload(PUSH_KIND.CONFIRMED, { date: '2026-12-13', time: '18:00', lang: 'ko', subId: 'B'.repeat(22) })),
+    );
+    assert.notEqual(a.options.tag, b.options.tag);
+  });
+
+  test('push: 구분 값 없는 옛 모양 tag(sh-watch-<날짜>-<HH:MM>)도 그대로 싣는다(서버를 되돌렸을 때와 배포 경계)', async () => {
+    const worker = loadWorker();
+    // 구독 id 를 받지 못한 서버(이전 판)의 본문
+    const payload = JSON.parse(pushPayload(PUSH_KIND.OVERDUE, { date: '2026-12-13', time: '18:00', lang: 'ko' }));
+    assert.equal(payload.tag, 'sh-watch-2026-12-13-18:00');
+    const { shown } = await dispatchPush(worker, payload);
+    assert.equal(shown.length, 1);
+    assert.equal(shown[0].options.tag, 'sh-watch-2026-12-13-18:00');
+    assert.equal(shown[0].options.renotify, true);
+    // 글자 그대로의 옛 본문도 같다
+    const literal = await dispatchPush(worker, { title: 'SafeHour', body: 'Alert', url: '/g', tag: 'sh-watch-2026-11-16-00:05' });
+    assert.equal(literal.shown[0].options.tag, 'sh-watch-2026-11-16-00:05');
+    assert.equal(literal.shown[0].options.renotify, true);
   });
 
   test('push: url 이 허용 목록 밖이면 /g 를 연다', async () => {
@@ -629,6 +684,18 @@ describe('서버 푸시', () => {
       'sh-watch-',
       'sh-watch-2026-11-16',
       'sh-watch-2026-11-16-18:00-x',
+      // 구분 값은 정확히 8자 소문자 16진수만 받는다
+      'sh-watch-2026-11-16-18:00-',
+      'sh-watch-2026-11-16-18:00-e1234e6',
+      'sh-watch-2026-11-16-18:00-e1234e670',
+      'sh-watch-2026-11-16-18:00-E1234E67',
+      'sh-watch-2026-11-16-18:00-e1234e6g',
+      'sh-watch-2026-11-16-18:00-e1234e67-',
+      'sh-watch-2026-11-16-18:00-e1234e67-e1234e67',
+      'sh-watch-2026-11-16-18:00-e1234e67\n',
+      'sh-watch-2026-11-16-18:00e1234e67',
+      'sh-watch-2026-11-16-e1234e67',
+      'sh-watch-device-e1234e67',
       'sh-watch-2026-11-16-1800',
       'sh-watch-26-11-16-18:00',
       'sh-watch-device2',
@@ -788,7 +855,7 @@ describe('환자 마감 알림 푸시 (sh-back)', () => {
 
   test('sh-watch 태그는 예전처럼 renotify 를 싣는다', async () => {
     const worker = loadWorker();
-    for (const tag of ['sh-watch-2026-11-23-18:00', 'sh-watch-device']) {
+    for (const tag of ['sh-watch-2026-11-23-18:00', 'sh-watch-2026-11-23-18:00-e1234e67', 'sh-watch-device']) {
       const { shown } = await dispatchPush(worker, { title: 'SafeHour', body: 'Alert', url: '/g', tag });
       assert.equal(shown[0].options.tag, tag);
       assert.equal(shown[0].options.renotify, true, tag);
@@ -816,6 +883,8 @@ describe('환자 마감 알림 푸시 (sh-back)', () => {
       'sh-back-26-11-23-18:00',
       'sh-back-2026-1-23-18:00',
       'sh-back-2026-11-23-18:00-x',
+      // 환자 마감 알림에는 구분 값이 없다. 붙어 오면 형식 밖이다
+      'sh-back-2026-11-23-18:00-e1234e67',
       'sh-back-2026-11-23-18:00:00',
       'sh-back-device',
       'sh-back-sh-watch-device',
@@ -908,15 +977,23 @@ describe('준비 확인 메시지', () => {
 });
 
 describe('판과 머리 주석', () => {
-  test('SW_VERSION 은 2026-11-23.1 이고 캐시 이름에 새 판이 붙으며 옛 판은 켜질 때 지운다', async () => {
+  test('SW_VERSION 은 2026-12-13.1 이고 캐시 이름에 새 판이 붙으며 옛 판은 켜질 때 지운다', async () => {
     const caches = new FakeCacheStorage();
-    for (const name of ['safehour-pages-2026-09-19.1', 'safehour-assets-2026-09-19.1']) await caches.open(name);
+    // 바로 앞 판(2026-11-23.1)의 캐시도 옛 판이다
+    for (const name of [
+      'safehour-pages-2026-09-19.1',
+      'safehour-assets-2026-09-19.1',
+      'safehour-pages-2026-11-23.1',
+      'safehour-assets-2026-11-23.1',
+    ]) {
+      await caches.open(name);
+    }
     const worker = loadWorker({ caches });
-    assert.equal(vm.runInContext('SW_VERSION', worker.context), '2026-11-23.1');
+    assert.equal(vm.runInContext('SW_VERSION', worker.context), '2026-12-13.1');
     await dispatchLifecycle(worker, 'install');
     await dispatchLifecycle(worker, 'activate');
     const names = (await caches.keys()).sort();
-    assert.deepEqual(names, ['safehour-assets-2026-11-23.1', 'safehour-pages-2026-11-23.1']);
+    assert.deepEqual(names, ['safehour-assets-2026-12-13.1', 'safehour-pages-2026-12-13.1']);
   });
 
   test('머리 주석에 spec 4.18, spec 4.13 이 없다', () => {

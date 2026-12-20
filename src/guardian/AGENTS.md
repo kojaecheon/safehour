@@ -14,6 +14,9 @@
   기기 저장소의 서버 삭제 대기와 `lib/trip/`의 요청 함수가 함께 쓴다(`lib/store/`는 `lib/trip/`을 불러올 수 없어 이 자리다)
 - 보호자 쪽 서버 알림 요청 모양(`pushRequests.js`: 구독·해지·상태 조회·오늘 함께 있음 본문, `SUB_ID_RE`, 응답 읽기 `read*`).
   보내기는 같은 `watchSend.js`다. 보호자 구독 실행기(`lib/notify/guardianPush.js`)와 저장소의 구독 해지 대기가 함께 쓴다
+- 보호자 마감 알림의 알림 칸 태그 조립(`watchTag.js`: 구독 id를 줄인 구분 값 `watchTagPart`, 태그 `watchNotificationTag`). 서버 푸시
+  문구(`lib/server/watch/text.js`)와 보호자 기기 알림(`lib/notify/device.js`, `runtime.js`)이 같은 함수를 부른다. 서버와 기기가 함께
+  가져올 수 있는 순수 모듈 자리이고 구독 id 형식(`SUB_ID_RE`)이 여기 있어 이 폴더에 둔다
 - 받은 링크 붙여넣기 해석(`link.js`의 `fragmentFromPasted`): 링크 전체, 메신저 문장 속의 첫 http(s) 링크, `#암호문`, `#` 없는 암호문에서
   암호문 하나를 꺼낸다. 받은 일정 화면의 붙여넣기 절(`components/guardian/PasteLink.js`)이 공개 진입점(`index.js`)으로 쓴다
 
@@ -49,6 +52,10 @@
   본문은 `watchId`·`subscription.endpoint`·`keys.p256dh`·`keys.auth`·`lang`만 담고(`expirationTime`과 그 밖의 필드는 싣지 않는다), `p256dh`는
   65바이트(첫 바이트 `0x04`), `auth`는 16바이트, `endpoint`는 `https:` 2,048자 이하다. 오류 메시지에 `endpoint`와 키를 담지 않는다. 서버
   허용 목록과 같은지는 `test/guardian-push-requests.test.js`, 진짜 처리기를 통과하는지는 `test/watch-client-seam.test.js`가 본다.
+- **알림 칸 태그(`watchTag.js`)에는 `subId` 원문을 싣지 않는다.** 들어가는 것은 `subId`를 FNV-1a 32비트로 줄인 8자 소문자
+  16진수뿐이고, `subId`가 형식(`SUB_ID_RE`)에 맞지 않으면 구분 값 없이 옛 모양 태그를 만든다(알림을 버리지 않는다). 계산을 바꾸면
+  서버, 보호자 기기, 서비스 워커 정규식(`public/sw.js`의 `PUSH_TAG_RE`)이 함께 맞아야 한다. 배포 경계에서 한쪽만 다른 값을 내면 같은
+  마감의 알림이 두 줄이 된다. 이 모듈은 `pushRequests.js` 말고 아무것도 가져오지 않는다.
 - **붙여 넣은 글은 서버로 보내지 않고 주소창에도 싣지 않는다.** `fragmentFromPasted`는 순수 함수이고 맞는 암호문 하나 또는 `null`만
   돌려준다. 공백·줄바꿈을 건너 이어 붙이지 않고, 보이지 않는 글자를 지우며, 글 길이 상한은 `PASTE_MAX_CHARS`(32,768자, 입력란
   `maxLength`와 같다)다. PIN이 붙은 글은 `null`이다: 꺼낸 암호문의 끝이 정규 base64url 끝이 아니거나, 끝이 PIN 모양(숫자가 아닌 글자 뒤
@@ -75,5 +82,7 @@
 - 7일 범위 밖 날짜가 없는지, 짧은 체류는 출국일에서 멈추는지 확인한다.
 - 붙여넣기 해석: 메신저 모양, PIN이 붙은 글(이음 글자 포함), 끝이 `-`·`_`인 진짜 암호문, 긴 서식 표시 묶음의 실행 시간을
   `test/guardian-paste.test.js`가 고정한다.
+- 알림 칸 태그: 구분 값의 고정 벡터(FNV-1a 32비트), 형식이 틀린 구독 id와 구분 값, 가져오는 모듈이 하나뿐인지를
+  `test/guardian-watch-tag.test.js`가 고정한다.
 - 링크 길이를 측정하는 테스트가 있다. 최악 크기 7일 범위(7·14·45박 체류 모두)가 8,000자 미만이어야 한다. `watchId`를 담은 경우도
   잰다(7박 6,490자에서 6,538자). **스냅샷에 필드를 더하기 전에 이 테스트를 돌려** 길이 변화를 확인한다.

@@ -16,6 +16,7 @@ import { DUE_OUTCOME, processDue } from '../lib/server/watch/due.js';
 import { armIndexedDates, armPending } from '../lib/server/watch/arm.js';
 import { deleteWatch, putDeadlines } from '../lib/server/watch/patient.js';
 import { translate } from '../src/i18n/index.js';
+import { watchTagPart } from '../src/guardian/watchTag.js';
 import { IDS, SECRET, subscriptionFixture, testCtx } from './watch-fixtures.js';
 
 const TODAY = '2026-11-20';
@@ -90,9 +91,13 @@ function assertNoInternals(result, watchKey, devices = []) {
 
 const sentBody = (ctx, i = 0) => JSON.parse(ctx.push.sent[i].payload);
 
-/** 마감 지남 푸시 중 그 endpoint 로 간 것 */
+/** 마감 지남 푸시 중 그 endpoint 로 간 것. tag 끝의 8자는 보낼 때 읽은 구독 id 를 줄인 값이다(src/guardian/watchTag.js) */
 const overdueTo = (ctx, endpoint, time = '14:30') =>
-  ctx.push.sent.filter((s) => s.subscription.endpoint === endpoint && JSON.parse(s.payload).tag === `sh-watch-${TODAY}-${time}`);
+  ctx.push.sent.filter(
+    (s) => s.subscription.endpoint === endpoint && new RegExp(`^sh-watch-${TODAY}-${time}-[0-9a-f]{8}$`).test(JSON.parse(s.payload).tag),
+  );
+/** 보낸 푸시 하나의 tag 끝 8자 */
+const tagPartOf = (sent) => JSON.parse(sent.payload).tag.slice(-8);
 
 /**
  * kv.exec 를 감싼다. match(batch) 가 처음 참인 배치 직전에 race(엇갈려 끼어드는 요청)를 한 번 돌린다.
@@ -434,6 +439,9 @@ test('구독: 마감 지남 푸시를 보내는 사이 새 기기로 다시 구�
   // 예약 업체가 다시 부른다
   assert.equal((await processDue(ctx, due)).outcome, DUE_OUTCOME.SENT);
   assert.equal(overdueTo(ctx, OTHER_ENDPOINT).length, 1);
+  // tag 의 구분 값은 보낼 때 읽은 구독을 따른다: 새 기기로 간 푸시는 새 구독 id 의 값이다
+  assert.equal(tagPartOf(overdueTo(ctx, OTHER_ENDPOINT)[0]), watchTagPart(resub.subId));
+  assert.notEqual(tagPartOf(overdueTo(ctx, old.subscription.endpoint)[0]), watchTagPart(resub.subId));
   assert.equal((await processDue(ctx, due)).outcome, DUE_OUTCOME.SKIP_DUP);
   assert.equal(overdueTo(ctx, OTHER_ENDPOINT).length, 1);
 });

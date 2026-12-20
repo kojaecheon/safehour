@@ -31,7 +31,7 @@ export const PUSH_PATHS = Object.freeze({
   remind: '/api/watch/remind',
 });
 
-/** 구독 id: 16바이트 base64url (서버 lib/server/watch/keys.js SUB_ID_RE 와 같다) */
+/** 구독 id: 16바이트 base64url (서버 lib/server/watch/keys.js SUB_ID_RE 와 같다). 알림 칸 태그의 구분 값(./watchTag.js)도 이 형식일 때만 만든다 */
 export const SUB_ID_RE = /^[A-Za-z0-9_-]{22}$/;
 /** endpoint 문자열 상한 (서버 lib/server/watch/requests.js 와 같다) */
 export const MAX_ENDPOINT_CHARS = 2048;
