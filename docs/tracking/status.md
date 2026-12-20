@@ -1,6 +1,6 @@
 # 현재 위치
 
-기준: 2026-12-21 · `main` 3f7421c(PR #57, 재심사 준비 문서·README 현행화·재심사 기간 병합 규칙)
+기준: 2026-12-21 · `main` b04c275(PR #59, 시험 도우미의 기다림 한도·README 굵은 글씨 표시)
 
 ## 한 줄 요약
 
@@ -19,7 +19,7 @@
 | `npm run e2e` | 통과: 304건 전부, 건너뜀 0 (2026-12-21, 서버 알림 스위치 전 정리까지. next 16.4.6. 서버 알림 화면 테스트는 스위치가 꺼진 서버 앞에서 `/api/push/config`·`/api/watch*`를 가짜 응답으로, 브라우저 푸시는 `stubPushApi` 대역으로 대신한다. 푸시 수신 시험 하나는 새 헤드리스 크롬을 따로 띄운다) |
 | `npm run audit` | 통과: 취약점 0건(2026-12-05, next·eslint-config-next 16.4.6 으로 올린 뒤. 처음 통과는 2026-11-02 next 16.4.3·sharp 0.35.5·source-map-js 1.2.2) |
 | 실행 확인 | 빌드 결과를 띄워 상태 확인 경로 200, 시작 화면 200, 로그인 없는 판정 요청 401을 확인 |
-| 운영 배포 확인 | `npm run verify:deploy -- https://safehour.vercel.app` 13건 통과 (2026-11-12 23:00 KST, `main` ba11dc9: 일정 API 200, 엔진 2.0.0, 후보 100). 같은 날 뒤의 병합(#38~#40, 주석만)은 `--skip-plan`으로 11건 통과. 2026-12-04 PR #52(결정 21) 병합 뒤 `--skip-plan` 11건 통과, `sw.js` 판 `2026-11-23.1`, `/api/push/config` `enabled:false`, `POST /api/watch/remind` 503 `SAFEHOUR_SERVER_PUSH_OFF`. 2026-12-05 PR #54(next 16.4.6) 병합 뒤 13건 통과(`main` 042733e: 일정 API 200, 엔진 2.0.0, 후보 99). 2026-12-07 PR #55(장소 번호 가리기) 병합 뒤 13건 통과(`main` cd5704f, 후보 99). 같은 날 PR #56(응답 캐시의 거리 값 빼기·지난 파일 정리) 병합 뒤 `--skip-plan` 11건 통과(`main` 45dd515). 2026-12-20 재심사 등록 전 확인으로 13건 통과(`main` 45dd515, 후보 99, `/api/push/config` `enabled:false`). 2026-12-21 PR #57(문서만) 병합 뒤 `--skip-plan` 11건 통과(`main` 3f7421c, `/api/push/config` `enabled:false`, `POST /api/watch/remind` 503) |
+| 운영 배포 확인 | `npm run verify:deploy -- https://safehour.vercel.app` 13건 통과 (2026-11-12 23:00 KST, `main` ba11dc9: 일정 API 200, 엔진 2.0.0, 후보 100). 같은 날 뒤의 병합(#38~#40, 주석만)은 `--skip-plan`으로 11건 통과. 2026-12-04 PR #52(결정 21) 병합 뒤 `--skip-plan` 11건 통과, `sw.js` 판 `2026-11-23.1`, `/api/push/config` `enabled:false`, `POST /api/watch/remind` 503 `SAFEHOUR_SERVER_PUSH_OFF`. 2026-12-05 PR #54(next 16.4.6) 병합 뒤 13건 통과(`main` 042733e: 일정 API 200, 엔진 2.0.0, 후보 99). 2026-12-07 PR #55(장소 번호 가리기) 병합 뒤 13건 통과(`main` cd5704f, 후보 99). 같은 날 PR #56(응답 캐시의 거리 값 빼기·지난 파일 정리) 병합 뒤 `--skip-plan` 11건 통과(`main` 45dd515). 2026-12-20 재심사 등록 전 확인으로 13건 통과(`main` 45dd515, 후보 99, `/api/push/config` `enabled:false`). 2026-12-21 PR #57(문서만) 병합 뒤 `--skip-plan` 11건 통과(`main` 3f7421c, `/api/push/config` `enabled:false`, `POST /api/watch/remind` 503). 같은 날 PR #59(시험 도우미와 README 한 줄, 운영 코드 변경 없음) 병합 뒤 `--skip-plan` 11건 통과(`main` b04c275) |
 
 ## 만들어졌고 테스트가 있는 것
 
