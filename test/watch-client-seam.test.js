@@ -11,10 +11,15 @@
 
 import { after, before, describe, mock, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 
+import { deliverToDevice } from '../lib/notify/device.js';
+import { createNotifier } from '../lib/notify/runtime.js';
+import { processDue } from '../lib/server/watch/due.js';
 import { createWatchHandlers } from '../lib/server/watch/handlers.js';
 import { watchKeyOf } from '../lib/server/watch/keys.js';
 import { SUB_ROLE, readDay, readSub } from '../lib/server/watch/records.js';
+import { createMemoryStorage, createStore } from '../lib/store/index.js';
 import { CLIENT_INVALID, WATCH_API_TIMEOUT_MS, createWatchApi, sendWatchRequest } from '../lib/trip/watchApi.js';
 import { SESSION_COOKIE, createSessionToken } from '../src/auth/session.js';
 import {
@@ -44,6 +49,7 @@ import {
   removeAllRequest,
   removeRequest,
 } from '../src/guardian/watchRequests.js';
+import { watchTagPart } from '../src/guardian/watchTag.js';
 import { addDays, eachDate } from '../src/stay/time.js';
 import { subscriptionFixture, testCtx, watchRouteEnv } from './watch-fixtures.js';
 
@@ -466,6 +472,110 @@ describe('보호자 경로와 이은 요청', () => {
     expectKind(await send(subscribeRequest({ watchId: ids.watchId, subscription: pushSubscriptionJson(), lang: 'ko' })), WATCH_KIND.NOT_FOUND, 404);
     // 서버가 구독을 지켜보기와 함께 지웠다(해지도 404 라 삭제 대기에서 빠진다)
     expectKind(await send(unsubscribeRequest({ watchId: ids.watchId, subId })), WATCH_KIND.NOT_FOUND, 404);
+  });
+
+  test('알림 칸 tag: 진짜 구독 응답의 subId 를 기기 기록에 넣고 낸 기기 알림 tag 가, 진짜 예약 처리가 보낸 푸시의 tag 와 같다', async () => {
+    // 서버와 기기는 같은 함수(src/guardian/watchTag.js)에 같은 subId 를 넣어 tag 를 만든다. 각자의 리터럴로만 보면 한쪽이
+    // 어긋나도 통과하므로, 서버가 준 subId 로 양쪽을 실제로 돌려 견준다
+    const { patient, ids, send } = await watched();
+    expectKind(
+      await patient.api.deadlines({ ...ids, expiresOn: EXPIRES_ON, days: [{ date: TODAY, deadlines: ['14:30'] }] }),
+      WATCH_KIND.OK,
+      200,
+    );
+    const subscription = pushSubscriptionJson();
+    const subscribed = await send(subscribeRequest({ watchId: ids.watchId, subscription, lang: 'ko' }));
+    expectKind(subscribed, WATCH_KIND.OK, 200);
+    const { subId } = readSubscribeData(subscribed.data);
+
+    // 서버: 마감 + 10분에 진짜 예약 처리가 보낸 마감 지남 푸시
+    const watchKey = watchKeyOf(ids.watchId, patient.env.SAFEHOUR_WATCH_OWNER_SECRET);
+    patient.ctx.clock.set('2026-11-20T05:40:00Z'); // 14:40 KST
+    assert.equal((await processDue(patient.ctx, { watchKey, date: TODAY, time: '14:30' })).outcome, 'SENT');
+    const overdue = JSON.parse(patient.ctx.push.sent.at(-1).payload);
+    assert.match(overdue.tag, /^sh-watch-2026-11-20-14:30-[0-9a-f]{8}$/);
+    assert.equal(overdue.tag.slice(-8), watchTagPart(subId));
+    assert.ok(!patient.ctx.push.sent.at(-1).payload.includes(subId), '푸시 본문에 구독 id 원문이 없다');
+
+    // 기기: 구독 실행기가 쓰는 모양 그대로 구독 기록을 두고(lib/store/guardianPush.js), 알림 실행기와 진짜 deliverToDevice 로 낸다
+    const device = { ms: Date.parse('2026-11-20T14:29:00+09:00') };
+    const store = createStore({ storage: createMemoryStorage(), now: () => device.ms, timers: null });
+    store.setSession({
+      authenticated: true,
+      accountKey: 'acct_guardian_seam_0001',
+      expiresAt: new Date(device.ms + 12 * 3600_000).toISOString(),
+    });
+    assert.equal(store.writePrefs({ notifications: true }).ok, true);
+    const copy = {
+      snapshot: { days: [{ date: TODAY, patientReturn: [{ by: '14:30', placeName: '숙소', placeAddress: null }] }], watchId: ids.watchId },
+      importedAt: new Date(device.ms - 3600_000).toISOString(),
+      expiresAt: '2026-11-25T23:59:00+09:00',
+    };
+    assert.equal(store.writeGuardianCopy('seam', copy).ok, true);
+    const record = {
+      subs: [
+        {
+          watchId: ids.watchId,
+          subId,
+          lang: 'ko',
+          endpointHash: createHash('sha256').update(subscription.endpoint).digest('base64url'),
+          vapidKey: patient.env.SAFEHOUR_VAPID_PUBLIC_KEY,
+        },
+      ],
+      status: [],
+      gone: [],
+    };
+    assert.equal(store.writeGuardianPush(record).ok, true);
+    assert.equal(store.readGuardianPush().subs[0].subId, subId);
+
+    const shown = [];
+    const asked = [];
+    const pending = [];
+    const registration = {
+      active: { state: 'activated' },
+      getNotifications: async ({ tag } = {}) => {
+        asked.push(tag);
+        return [];
+      },
+      showNotification: async (title, options) => {
+        shown.push(options);
+      },
+    };
+    function NoConstructor() {
+      throw new Error('서비스 워커 경로에서는 생성자를 부르지 않는다');
+    }
+    NoConstructor.permission = 'granted';
+    const notifier = createNotifier({
+      store,
+      now: () => device.ms,
+      timers: { setTimeout: () => 0, clearTimeout() {} },
+      deliver: (item, options) => {
+        const result = deliverToDevice(item, {
+          store,
+          nav: { language: 'ko', serviceWorker: { getRegistration: async () => registration } },
+          NotificationImpl: NoConstructor,
+          win: null,
+          ...options,
+        });
+        pending.push(result);
+        return result;
+      },
+    });
+    notifier.start();
+    device.ms = Date.parse('2026-11-20T14:30:00+09:00');
+    notifier.tick();
+    assert.deepEqual(await Promise.all(pending), [true]);
+    notifier.stop();
+    assert.equal(shown.length, 1);
+    assert.equal(shown[0].tag, overdue.tag, '기기 알림과 서버 푸시가 알림 칸에서 한 줄이다');
+    assert.deepEqual(asked, [overdue.tag]);
+    assert.ok(!JSON.stringify(shown[0]).includes(subId), '기기 알림에 구독 id 원문이 없다');
+
+    // 환자가 '돌아왔어요'를 누르면 복귀 확인 푸시가 같은 tag 로 와 그 줄을 갈아 끼운다
+    patient.ctx.clock.set('2026-11-20T05:45:00Z');
+    expectKind(await patient.api.back({ ...ids, date: TODAY, by: '14:30' }), WATCH_KIND.OK, 200);
+    assert.equal(patient.ctx.push.sent.length, 2);
+    assert.equal(JSON.parse(patient.ctx.push.sent.at(-1).payload).tag, overdue.tag);
   });
 });
 

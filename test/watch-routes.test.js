@@ -25,6 +25,7 @@ import { KvError } from '../lib/server/watch/kv.js';
 import { ownerHashOf, watchKeyOf } from '../lib/server/watch/keys.js';
 import { SUB_ROLE, readDay, readSub, readWatch } from '../lib/server/watch/records.js';
 import { MAX_BODY_BYTES } from '../lib/server/watch/requests.js';
+import { watchTagPart } from '../src/guardian/watchTag.js';
 import { SESSION_SECRET } from './itinerary-fixtures.js';
 import { IDS, SECRET, streamedBody, subscriptionFixture, testCtx } from './watch-fixtures.js';
 
@@ -481,6 +482,47 @@ describe('환자와 보호자 흐름', () => {
       logs.map((l) => l.counts),
       [{ failed: 2 }, { failed: 0 }],
     );
+  });
+
+  test('마감 올리기·하루 1회 예약: 실패한 발행의 자리를 돌려주다 저장소가 실패하면 503 이고, 돌아오면 다시 올려 건다', async () => {
+    const { ctx, h } = setup();
+    await expectStatus(await h.register(call('POST', '/api/watch', registerBody(), { cookie: cookieFor(ctx, 'patient-1') })), 200);
+    const days = [{ date: TODAY, deadlines: ['14:30'] }];
+    const UNAVAILABLE = { ok: false, errorCode: 'SAFEHOUR_SERVER_PUSH_UNAVAILABLE', message: '서버 알림을 잠시 쓸 수 없습니다.' };
+    // 예약 업체가 실패하고, 횟수 제한 되돌리기(DECR) 배치만 저장소에서 실패한다
+    ctx.scheduler.fail = true;
+    const inner = ctx.kv;
+    ctx.kv = {
+      async exec(batch) {
+        if (batch.some((c) => c[0] === 'DECR')) throw new KvError('KV_UNAVAILABLE');
+        return inner.exec(batch);
+      },
+    };
+    const lines = captureLogs();
+    // 다른 저장소 장애와 같은 503 이다. 클라이언트는 실패한 업로드로 보고 uploadPending 만 남긴다. armFailed 가 없어 60초 재시도는
+    // 걸리지 않고, 다음 계기(앱 열기, 화면 복귀, 일정 변경, 온라인 복귀, 자정 등)의 업로드나 하루 1회 예약이 다시 건다
+    assert.deepEqual(await expectStatus(await h.deadlines(call('PUT', '/api/watch/deadlines', deadlinesBody(days))), 503), UNAVAILABLE);
+    assert.deepEqual(
+      await expectStatus(await h.cronArm(call('GET', '/api/cron/watch-arm', undefined, { headers: BEARER })), 503),
+      UNAVAILABLE,
+    );
+    assert.deepEqual(
+      logsOf(lines()).map((l) => [l.route, l.errorCode]),
+      [
+        ['watch.deadlines', 'SAFEHOUR_SERVER_PUSH_UNAVAILABLE'],
+        ['watch.cron', 'SAFEHOUR_SERVER_PUSH_UNAVAILABLE'],
+      ],
+    );
+    assert.deepEqual((await readDay({ ...ctx, kv: inner }, WATCH_KEY, TODAY)).armed, {});
+    // 저장소와 예약 업체가 돌아오면 같은 전체를 다시 올려 건다
+    ctx.kv = inner;
+    ctx.scheduler.fail = false;
+    assert.deepEqual(await expectStatus(await h.deadlines(call('PUT', '/api/watch/deadlines', deadlinesBody(days))), 200), {
+      ok: true,
+      expiresOn: EXPIRES_ON,
+      armFailed: 0,
+    });
+    assert.deepEqual(Object.keys((await readDay(ctx, WATCH_KEY, TODAY)).armed), ['14:30']);
   });
 
   test('DELETE /api/watch { all: true }: 그 계정의 지켜보기만 지운다', async () => {
@@ -1304,8 +1346,11 @@ describe('기록과 계약', () => {
 
   test('기록: 어느 경로의 기록에도 watchId·토큰·subId·endpoint·날짜·시각·계정 키가 없다', async () => {
     const lines = captureLogs();
-    const { subId, subscription, patient, guardian } = await tour();
+    const { ctx, subId, subscription, patient, guardian } = await tour();
     const logs = logsOf(lines());
+    // 마감 지남 푸시의 tag 에는 구독 id 를 줄인 구분 값이 붙어 나갔다. 그 값도 tag 도 기록에는 없어야 한다
+    const overdue = ctx.push.sent.map((sent) => JSON.parse(sent.payload)).find((payload) => payload.url === '/g' && payload.tag !== 'sh-watch-device');
+    assert.equal(overdue.tag, `sh-watch-${TODAY}-14:30-${watchTagPart(subId)}`);
     // 처리기를 부른 만큼 한 줄씩
     assert.equal(logs.length, 19);
     const routes = new Set(logs.map((l) => l.route));
@@ -1326,6 +1371,8 @@ describe('기록과 계약', () => {
       UNKNOWN_WATCH_ID,
       IDS.writeToken,
       subId,
+      watchTagPart(subId),
+      'sh-watch',
       subscription.endpoint,
       subscription.p256dh,
       subscription.auth,

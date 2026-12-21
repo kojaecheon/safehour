@@ -20,7 +20,8 @@ import {
   redisKeys,
 } from '../lib/server/watch/keys.js';
 import { sealJson, openJson } from '../lib/server/watch/seal.js';
-import { WATCH_LIMITS, hitRate } from '../lib/server/watch/limits.js';
+import { WATCH_LIMITS, hitRate, releaseRate, reserveRate } from '../lib/server/watch/limits.js';
+import { KvError } from '../lib/server/watch/kv.js';
 import { IDS, SECRET, SEAL_KEY, testCtx } from './watch-fixtures.js';
 
 const B64URL_43 = /^[A-Za-z0-9_-]{43}$/;
@@ -316,3 +317,172 @@ test('hitRate 키에 주체가 그대로 들어가지 않는다', async () => {
   assert.equal(incr[1], ctx.keys.rate(rateKeyOf({ bucket: 'create', subject }, SECRET), window));
   for (const cmd of seen) assert.ok(!JSON.stringify(cmd).includes(subject));
 });
+
+// ---- 먼저 세고 실패하면 되돌리기 (reserveRate·releaseRate) ----
+
+const DAY_SEC = 86400;
+/** 그 시각이 든 하루 창의 계수기 키 */
+const dayCounter = (ctx, bucket, subject, ms = ctx.now()) =>
+  ctx.keys.rate(rateKeyOf({ bucket, subject }, SECRET), Math.floor(ms / (DAY_SEC * 1000)));
+
+/** kv 로 나간 배치를 쌓는다 */
+function recordBatches(ctx) {
+  const batches = [];
+  const inner = ctx.kv;
+  ctx.kv = {
+    async exec(batch) {
+      batches.push(batch.map((cmd) => [...cmd]));
+      return inner.exec(batch);
+    },
+  };
+  return { batches, inner };
+}
+
+test('reserveRate 는 한도까지 자리를 주고, 넘으면 되돌린 뒤 null 이다', async () => {
+  const ctx = testCtx();
+  const subject = watchKeyOf(IDS.watchId, SECRET);
+  const key = dayCounter(ctx, 'arm', subject);
+  const { batches, inner } = recordBatches(ctx);
+  for (let i = 0; i < WATCH_LIMITS.arm.limit; i += 1) {
+    const slot = await reserveRate(ctx, 'arm', subject);
+    // 자리는 규칙과 잡은 창의 키를 담은 얼린 값이다
+    assert.deepEqual(slot, { rule: WATCH_LIMITS.arm, key }, `${i + 1}번째`);
+    assert.ok(Object.isFrozen(slot));
+  }
+  assert.deepEqual(await inner.exec([['GET', key]]), ['120']);
+  // 자리를 잡는 배치는 hitRate 와 같다(INCR + EXPIRE). 되돌리는 배치는 아직 없다
+  assert.equal(batches.length, WATCH_LIMITS.arm.limit);
+  for (const batch of batches) {
+    assert.deepEqual(batch, [
+      ['INCR', key],
+      ['EXPIRE', key, DAY_SEC + 60],
+    ]);
+  }
+  // 한도를 넘으면 방금 센 것을 되돌리고 null 이다. 계수기는 한도 값 그대로다
+  batches.length = 0;
+  assert.equal(await reserveRate(ctx, 'arm', subject), null);
+  assert.equal(await reserveRate(ctx, 'arm', subject), null);
+  assert.deepEqual(await inner.exec([['GET', key]]), ['120']);
+  // 되돌리는 배치마다 같은 키의 EXPIRE 가 함께 간다
+  assert.deepEqual(batches, [
+    [
+      ['INCR', key],
+      ['EXPIRE', key, DAY_SEC + 60],
+    ],
+    [
+      ['DECR', key],
+      ['EXPIRE', key, DAY_SEC + 60],
+    ],
+    [
+      ['INCR', key],
+      ['EXPIRE', key, DAY_SEC + 60],
+    ],
+    [
+      ['DECR', key],
+      ['EXPIRE', key, DAY_SEC + 60],
+    ],
+  ]);
+  // 다른 주체와 다른 항목은 따로 센다. 키에 주체가 그대로 들어가지 않는다
+  assert.notEqual(await reserveRate(ctx, 'arm', 'subject-b'), null);
+  assert.notEqual(await reserveRate(ctx, 'armFail', subject), null);
+  assert.ok(!JSON.stringify(batches).includes(subject));
+  // 창이 바뀌면 다시 자리를 준다
+  ctx.clock.advanceMin(24 * 60);
+  const next = await reserveRate(ctx, 'arm', subject);
+  assert.equal(next.key, dayCounter(ctx, 'arm', subject));
+  assert.notEqual(next.key, key);
+});
+
+test('releaseRate 는 잡은 자리 하나를 돌려주고, 돌려준 자리는 다시 잡을 수 있다', async () => {
+  const ctx = testCtx();
+  const subject = watchKeyOf(IDS.watchId, SECRET);
+  const key = dayCounter(ctx, 'arm', subject);
+  const slots = [];
+  for (let i = 0; i < WATCH_LIMITS.arm.limit; i += 1) slots.push(await reserveRate(ctx, 'arm', subject));
+  assert.equal(await reserveRate(ctx, 'arm', subject), null);
+  const { batches, inner } = recordBatches(ctx);
+  await releaseRate(ctx, slots[0]);
+  // DECR 와 같은 키의 EXPIRE 가 한 배치로 간다
+  assert.deepEqual(batches, [
+    [
+      ['DECR', key],
+      ['EXPIRE', key, DAY_SEC + 60],
+    ],
+  ]);
+  assert.deepEqual(await inner.exec([['GET', key]]), ['119']);
+  assert.notEqual(await reserveRate(ctx, 'arm', subject), null);
+  assert.equal(await reserveRate(ctx, 'arm', subject), null);
+  assert.deepEqual(await inner.exec([['GET', key]]), ['120']);
+  // hitRate 와 같은 계수기를 쓴다
+  assert.equal(await hitRate(ctx, 'arm', subject), false);
+});
+
+test('releaseRate 는 잡은 창의 키를 줄이고, 지금 시각으로 키를 다시 계산하지 않는다', async () => {
+  const ctx = testCtx({ at: '2026-11-20T23:59:59Z' }); // 하루 창(UTC)의 마지막 1초
+  const subject = watchKeyOf(IDS.watchId, SECRET);
+  const oldKey = dayCounter(ctx, 'arm', subject);
+  const first = await reserveRate(ctx, 'arm', subject);
+  const second = await reserveRate(ctx, 'arm', subject);
+  assert.deepEqual([first.key, second.key], [oldKey, oldKey]);
+  // 자리를 쥔 채 창이 바뀐다
+  ctx.clock.set('2026-11-21T00:00:02Z');
+  const newKey = dayCounter(ctx, 'arm', subject);
+  assert.notEqual(newKey, oldKey);
+  const { batches, inner } = recordBatches(ctx);
+  await releaseRate(ctx, first);
+  assert.deepEqual(batches, [
+    [
+      ['DECR', oldKey],
+      ['EXPIRE', oldKey, DAY_SEC + 60],
+    ],
+  ]);
+  // 옛 창의 계수기가 줄고, 새 창의 계수기(-1)는 생기지 않는다
+  assert.deepEqual(await inner.exec([['GET', oldKey], ['GET', newKey]]), ['1', null]);
+});
+
+test('releaseRate 가 만든 키에도 만료가 걸린다', async () => {
+  const ctx = testCtx();
+  const subject = watchKeyOf(IDS.watchId, SECRET);
+  const slot = await reserveRate(ctx, 'arm', subject);
+  // 실제로는 일어나지 않는 경우다(자리는 발행 한 번 동안만 쥔다). 키가 사라진 뒤에 돌려줘도 만료 없는 키가 남지 않는지 본다
+  ctx.clock.advanceMin((DAY_SEC + 60) / 60);
+  assert.deepEqual(await ctx.kv.exec([['GET', slot.key]]), [null]);
+  await releaseRate(ctx, slot);
+  assert.deepEqual(await ctx.kv.exec([['GET', slot.key]]), ['-1']);
+  ctx.clock.advanceMin((DAY_SEC + 60) / 60);
+  assert.deepEqual(await ctx.kv.exec([['GET', slot.key]]), [null]);
+});
+
+test('reserveRate 는 모르는 항목이나 빈 주체면 저장소에 닿기 전에 던지고, 저장소 장애는 KvError 를 그대로 던진다', async () => {
+  const ctx = testCtx();
+  const { batches, inner } = recordBatches(ctx);
+  await assert.rejects(reserveRate(ctx, 'maxDays', 'x'), TypeError);
+  await assert.rejects(reserveRate(ctx, 'nope', 'x'), TypeError);
+  await assert.rejects(reserveRate(ctx, 'arm', ''), TypeError);
+  await assert.rejects(reserveRate(ctx, 'arm', null), TypeError);
+  assert.equal(batches.length, 0);
+  const isUnavailable = (err) => err instanceof KvError && err.code === 'KV_UNAVAILABLE';
+  const failOn = (name) => ({
+    async exec(batch) {
+      if (batch.some((cmd) => cmd[0] === name)) throw new KvError('KV_UNAVAILABLE');
+      return inner.exec(batch);
+    },
+  });
+  // 세는 배치가 실패하면 자리를 주지 않고 던진다
+  ctx.kv = failOn('INCR');
+  await assert.rejects(reserveRate(ctx, 'arm', 'x'), isUnavailable);
+  assert.deepEqual(await inner.exec([['GET', dayCounter(ctx, 'arm', 'x')]]), [null]);
+  // 한도를 넘겨 되돌리는 배치가 실패해도 던진다. 계수기는 한도를 넘은 값으로 남는다(그 창은 막힌 채다)
+  ctx.kv = inner;
+  for (let i = 0; i < WATCH_LIMITS.arm.limit; i += 1) assert.notEqual(await reserveRate(ctx, 'arm', 'x'), null);
+  ctx.kv = failOn('DECR');
+  await assert.rejects(reserveRate(ctx, 'arm', 'x'), isUnavailable);
+  assert.deepEqual(await inner.exec([['GET', dayCounter(ctx, 'arm', 'x')]]), ['121']);
+  // 돌려주는 배치가 실패해도 던진다. 그 자리는 계수기에 남는다
+  ctx.kv = inner;
+  const slot = await reserveRate(ctx, 'arm', 'y');
+  ctx.kv = failOn('DECR');
+  await assert.rejects(releaseRate(ctx, slot), isUnavailable);
+  assert.deepEqual(await inner.exec([['GET', slot.key]]), ['1']);
+});
+

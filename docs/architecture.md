@@ -137,7 +137,8 @@ Next.js 라우트 핸들러 (무상태)
                 /api/push/config, /api/watch/subscribe·status·mute
 기기 저장소(lib/store): guardianPush 레코드(subs·status·gone), 서버 삭제 대기의 구독 해지 항목(저장소가 직접 DELETE)
 서비스 워커(public/sw.js): push 를 받아 알림, 준비 확인(SAFEHOUR_SW_INFO)에 답함
-기기 알림(lib/notify/device.js): 보호자 마감 지남은 서버 푸시와 같은 tag(R4)
+기기 알림(lib/notify/device.js): 보호자 마감 지남은 서버 푸시와 같은 tag(R4). 조립은 src/guardian/watchTag.js 한 곳이고
+  서버(lib/server/watch/text.js)도 같은 함수를 부른다. tag 끝의 구분 값은 구독 기록의 subId 를 줄인 8자다
 표시 규칙(순수): components/guardian/guardianPushView.js(항목), returnStatus.js(복귀 확인), pasteView.js(붙여넣기)
 ```
 
@@ -161,15 +162,15 @@ Next.js 라우트 핸들러 (무상태)
 | `src/tour-api/` | 관광공사 조회·캐시·언어 매칭, 후보 신호(실내·보행 부담·식이·휴무) 추정 | 외부 HTTP |
 | `src/adapters/` | 이동시간 추정(택시·대중교통), 기상 조회, 주소 검색, 좌표 변환 | 외부 HTTP |
 | `src/recovery/` | 병원 지침 게이트웨이(허용 목록), 안내문, 연결 | 체류 규칙 |
-| `src/guardian/` | 보호자 스냅샷 최소화, PIN 키 유도·암호화, 링크 조립, 잠금 | 브라우저 표준 암호 기능 |
+| `src/guardian/` | 보호자 스냅샷 최소화, PIN 키 유도·암호화, 링크 조립, 잠금, 서버 알림 요청 모양, 보호자 마감 알림의 알림 칸 태그 조립(`watchTag.js`) | 브라우저 표준 암호 기능 |
 | `src/auth/` | 소셜 로그인 흐름, 서명 쿠키 세션, 불투명 계정 키 유도 | Node 암호 기능 |
 | `src/i18n/` | 4개 언어 사전, 언어 결정, 안전 문구 병기 규칙 | 없음 |
 | `src/push/` | 웹 푸시 프로토콜: VAPID 서명(RFC 8292), 본문 암호화(RFC 8291 aes128gcm), endpoint 허용 목록, 보내기 | Node 암호 기능 + 외부 HTTP(푸시 서비스) |
 | `lib/server/` | 라우트 핸들러가 쓰는 조립·검증·로그·운영 스위치 | 위 모두 |
-| `lib/server/watch/` | 서버 알림(ADR-0012): 저장소(REST)·키·봉인·횟수 제한·레코드, 예약 어댑터, 예약 걸기·처리, 환자·보호자 동작, 문구, 설정 | `src/push/` + `src/stay/`의 시각 도우미·기본값 + `src/i18n/` 입구(문구 파일만) + 외부 HTTP(Upstash·QStash) |
+| `lib/server/watch/` | 서버 알림(ADR-0012): 저장소(REST)·키·봉인·횟수 제한·레코드, 예약 어댑터, 예약 걸기·처리, 환자·보호자 동작, 문구, 설정 | `src/push/` + `src/stay/`의 시각 도우미·기본값 + `src/i18n/` 입구와 `src/guardian/watchTag.js`(둘 다 문구 파일만) + 외부 HTTP(Upstash·QStash) |
 | `lib/store/` | 기기 저장소 읽기·쓰기, 계정 이름공간, 보기 전용 신호, 서버 알림 기기 상태와 서버 삭제 대기 | 브라우저 저장소 + 로그아웃·`DELETE /api/watch`·`DELETE /api/watch/subscribe` 경로(`src/guardian/watchSend.js`, `pushRequests.js`) |
 | `lib/trip/` | 변화 감지와 재계획 조정, 서버 호출, 표시 가공, 서버 알림 동기화 실행기(`watchSync`) | 기기 저장소 + 서버 라우트 |
-| `lib/notify/` | 알림 예약과 기기 알림, 보호자 서버 알림 구독 실행기(`guardianPush`) | 기기 저장소 + `/api/push/config`·`/api/watch/subscribe`·`status`·`mute`(`src/guardian/`의 요청 모양과 보내기) |
+| `lib/notify/` | 알림 예약과 기기 알림, 보호자 서버 알림 구독 실행기(`guardianPush`) | 기기 저장소 + `/api/push/config`·`/api/watch/subscribe`·`status`·`mute`(`src/guardian/`의 요청 모양과 보내기, 알림 칸 태그 조립) |
 | `app/` | 화면과 라우트 핸들러 | 위 모두 |
 | `components/` | 화면 부품 | 문구·스타일·클라이언트 조정 |
 

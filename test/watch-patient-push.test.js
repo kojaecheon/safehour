@@ -23,10 +23,11 @@ import {
   writeWatch,
 } from '../lib/server/watch/records.js';
 import { dedupIdOf, newSubId, ownerHashOf, rateKeyOf, topicOf, watchKeyOf, writeHashOf } from '../lib/server/watch/keys.js';
-import { countRate } from '../lib/server/watch/limits.js';
+import { countRate, hitRate } from '../lib/server/watch/limits.js';
 import { KvError } from '../lib/server/watch/kv.js';
 import { markBack, putDeadlines, registerWatch } from '../lib/server/watch/patient.js';
 import { translate } from '../src/i18n/index.js';
+import { watchTagPart } from '../src/guardian/watchTag.js';
 import { IDS, SECRET, subscriptionFixture, testCtx } from './watch-fixtures.js';
 
 const TODAY = '2026-11-20';
@@ -210,6 +211,31 @@ test('환자 예약 실패는 armFail 로 세고 armPending 의 failed 에 함�
   ctx.scheduler.schedule = inner;
   assert.deepEqual(await armPending(ctx, watchKey, [TODAY]), { armed: 1, failed: 0 });
   assert.deepEqual(Object.keys((await readDay(ctx, watchKey, TODAY)).patientArmed), ['14:30']);
+});
+
+test('보호자 발행이 실패하면 잡은 자리를 돌려주고, 실패 한도(armFail)를 넘긴 날에도 보호자 예약을 먼저 시도한다', async () => {
+  const ctx = testCtx();
+  const { watchKey } = await seed(ctx, { deadlines: ['14:30', '16:00'] });
+  for (let i = 0; i < 40; i += 1) await hitRate(ctx, 'armFail', watchKey);
+  ctx.scheduler.fail = true;
+  // 실패 한도를 넘긴 뒤의 한 번은 첫 보호자 마감이다. 실패하면 남은 보호자·환자 마감은 시도하지 않고 failed 로 센다
+  assert.deepEqual(await armPending(ctx, watchKey, [TODAY]), { armed: 0, failed: 4 });
+  assert.deepEqual(ctx.scheduler.calls.map(callLabel), [`g ${TODAY} 14:30`]);
+  // 실패한 발행은 arm 자리를 돌려준다(먼저 세었다가 되돌려 0 이다)
+  assert.equal(await dailyCount(ctx, 'arm', watchKey), '0');
+  assert.equal(await dailyCount(ctx, 'armFail', watchKey), '41');
+  const day = await readDay(ctx, watchKey, TODAY);
+  assert.deepEqual([day.armed, day.patientArmed], [{}, {}]);
+  // 예약 업체가 돌아오면 다음 호출이 보호자부터 모두 건다
+  ctx.scheduler.fail = false;
+  assert.deepEqual(await armPending(ctx, watchKey, [TODAY]), { armed: 4, failed: 0 });
+  assert.deepEqual(ctx.scheduler.calls.slice(1).map(callLabel), [
+    `g ${TODAY} 14:30`,
+    `g ${TODAY} 16:00`,
+    `p ${TODAY} 14:30`,
+    `p ${TODAY} 16:00`,
+  ]);
+  assert.equal(await dailyCount(ctx, 'arm', watchKey), '4');
 });
 
 test('하루 1회 예약(armIndexedDates)은 환자 구독이 있는 지켜보기에 환자 예약도 건다', async () => {
@@ -528,7 +554,14 @@ test('processDue 환자 보냄은 보호자 p: 와 k: 를 건드리지 않는다
   assert.deepEqual(Object.keys(day.patientArmed), ['14:30']);
   assert.equal(sentTo(ctx, patientEndpoint).length, 1);
   assert.equal(sentTo(ctx, guardianEndpoint).length, 1);
-  assert.equal(JSON.parse(sentTo(ctx, guardianEndpoint)[0].payload).tag, 'sh-watch-2026-11-20-14:30');
+  // 보호자 tag 끝에는 보호자 구독 id 를 줄인 8자가 붙고, 환자 마감 알림 tag 에는 환자 구독 id 가 있어도 붙지 않는다
+  const guardianSub = await readSub(ctx, watchKey);
+  const patientSub = await readSub(ctx, watchKey, { role: PATIENT });
+  assert.notEqual(patientSub.subId, guardianSub.subId);
+  assert.equal(
+    JSON.parse(sentTo(ctx, guardianEndpoint)[0].payload).tag,
+    `sh-watch-2026-11-20-14:30-${watchTagPart(guardianSub.subId)}`,
+  );
   assert.equal(JSON.parse(sentTo(ctx, patientEndpoint)[0].payload).tag, 'sh-back-2026-11-20-14:30');
 });
 

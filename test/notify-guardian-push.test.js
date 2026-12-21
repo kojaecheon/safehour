@@ -54,8 +54,11 @@ import {
   SW_UPDATE_TIMEOUT_MS,
   createGuardianPush,
 } from '../lib/notify/guardianPush.js';
+import { deliverToDevice } from '../lib/notify/device.js';
+import { createNotifier } from '../lib/notify/runtime.js';
 import { DEVICE_KEY, RECORD, SCHEMA_VERSION, accountRecordKey, createMemoryStorage, createStore } from '../lib/store/index.js';
 import { PUSH_PATHS } from '../src/guardian/pushRequests.js';
+import { watchNotificationTag, watchTagPart } from '../src/guardian/watchTag.js';
 import { WATCH_PATHS } from '../src/guardian/watchRequests.js';
 
 const ACCOUNT_A = 'acct_guardian_runner_a_0001';
@@ -1292,6 +1295,63 @@ describe('reconcile', () => {
     assert.equal(t.server.of('subscribe')[0].body.lang, 'en');
     assert.equal(t.store.readGuardianPush().subs[0].lang, 'en');
     assert.ok(!t.events.includes('subscribe'));
+    t.runner.stop();
+  });
+
+  test('다시 POST 로 구독 id 가 바뀌면 그 뒤에 낸 보호자 기기 알림의 tag 는 새 구독 id 를 따른다', async () => {
+    // 서버는 같은 주소의 다시 구독에도 구독 id 를 새로 준다. 기기 알림의 tag 구분 값은 낼 때 구독 기록에서 읽으므로
+    // (lib/notify/runtime.js) 다시 POST 뒤에는 서버가 새 구독으로 보내는 푸시와 같은 tag 가 된다
+    const t = setup({ subs: [subRecord(W1)], existing: { endpoint: E_EXISTING, key: VAPID } });
+    const shown = [];
+    const pending = [];
+    const registration = {
+      active: { state: 'activated' },
+      getNotifications: async () => [],
+      showNotification: async (title, options) => {
+        shown.push(options.tag);
+      },
+    };
+    // 알림 실행기는 12:00 에 사본의 오늘 18:00 마감을 예약한다. 그때의 구독 id 는 옛 것이다
+    const notifier = createNotifier({
+      store: t.store,
+      now: () => t.clock.ms,
+      timers: { setTimeout: () => 0, clearTimeout() {} },
+      deliver: (item, options) => {
+        const result = deliverToDevice(item, {
+          store: t.store,
+          nav: { language: 'ko', serviceWorker: { getRegistration: async () => registration } },
+          NotificationImpl: t.NotificationImpl,
+          win: null,
+          ...options,
+        });
+        pending.push(result);
+        return result;
+      },
+    });
+    notifier.start();
+    assert.deepEqual(
+      notifier.getItems().map((item) => item.time),
+      ['18:00'],
+    );
+    t.runner.start();
+    await t.runner.idle();
+    const before = t.store.readGuardianPush().subs[0].subId;
+    assert.equal(before, subRecord(W1).subId);
+
+    // 앱 언어를 바꾸면 다시 맞추기가 같은 브라우저 구독으로 다시 POST 하고, 서버가 새 구독 id 를 준다
+    assert.equal(t.store.writeLang('en').ok, true);
+    await until(() => t.server.of('subscribe').length === 1);
+    await t.runner.idle();
+    const after = t.store.readGuardianPush().subs[0].subId;
+    assert.equal(after, t.server.current.get(W1), '기록은 서버의 지금 구독 id 다');
+    assert.notEqual(after, before);
+
+    t.clock.ms = kst('18:00');
+    notifier.tick();
+    assert.deepEqual(await Promise.all(pending), [true]);
+    assert.deepEqual(shown, [watchNotificationTag(DATE, '18:00', watchTagPart(after))]);
+    assert.notEqual(shown[0], watchNotificationTag(DATE, '18:00', watchTagPart(before)), '옛 구독 id 의 tag 로 내지 않는다');
+    notifier.stop();
     t.runner.stop();
   });
 

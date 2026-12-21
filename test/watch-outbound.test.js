@@ -6,7 +6,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { PUSH_KIND, PUSH_TEXT_KEY, pushPayload } from '../lib/server/watch/text.js';
-import { pushToGuardian, pushToSubscription } from '../lib/server/watch/notify.js';
+import { pushConfirmedOnce, pushToGuardian, pushToSubscription } from '../lib/server/watch/notify.js';
+import { subscribeGuardian } from '../lib/server/watch/guardian.js';
+import { markBack } from '../lib/server/watch/patient.js';
 import {
   CRON_BUDGET_MS,
   EARLY_TOLERANCE_MS,
@@ -19,6 +21,7 @@ import {
 import { DUE_OUTCOME, processDue } from '../lib/server/watch/due.js';
 import {
   DAY_FIELD,
+  SUB_ROLE,
   claimDayField,
   indexMembers,
   readDay,
@@ -34,6 +37,7 @@ import { KvError } from '../lib/server/watch/kv.js';
 import { safety } from '../src/i18n/messages/notifications.js';
 import { translate } from '../src/i18n/index.js';
 import { NOTIFY_TITLE_KEY } from '../lib/notify/text.js';
+import { watchNotificationTag, watchTagPart } from '../src/guardian/watchTag.js';
 import { IDS, SECRET, subscriptionFixture, testCtx } from './watch-fixtures.js';
 
 const TODAY = '2026-11-20';
@@ -115,6 +119,11 @@ const isRateRead = (batch) => batch.some((c) => c[0] === 'GET' && String(c[1]).i
 const isClaim = (batch, time = '14:30') => batch.some((c) => c[0] === 'HSETNX' && c[2] === DAY_FIELD.pushed(time));
 const sentBody = (ctx, i = 0) => JSON.parse(ctx.push.sent[i].payload);
 const due = (watchKey, time = '14:30', date = TODAY) => ({ watchKey, date, time });
+/** 그 지켜보기의 지금 보호자 구독으로 만든 마감 태그 (서버와 기기가 함께 쓰는 src/guardian/watchTag.js) */
+const tagOfSub = async (ctx, watchKey, time = '14:30', date = TODAY) =>
+  watchNotificationTag(date, time, watchTagPart((await readSub(ctx, watchKey)).subId));
+const SUB_A = 'A'.repeat(22);
+const SUB_B = 'B'.repeat(22);
 
 // ---- 문구 ----
 
@@ -196,10 +205,48 @@ test('문구: payload 는 title·body·url·tag 뿐이고 url 은 /g 다', () =>
   const overdue = JSON.parse(pushPayload(PUSH_KIND.OVERDUE, { date: TODAY, time: '14:30', lang: 'en' }, REVIEWS[0]));
   const confirmed = JSON.parse(pushPayload(PUSH_KIND.CONFIRMED, { date: TODAY, time: '14:30', lang: 'en' }, REVIEWS[0]));
   const device = JSON.parse(pushPayload(PUSH_KIND.DEVICE_CHANGED, { lang: 'en' }, REVIEWS[0]));
-  // 확인 알림이 같은 마감의 마감 지남 알림을 갈아 끼운다
+  // subId 없이 만든 tag 는 구분 값 없는 옛 모양이다(구분 값이 붙는 경우는 아래 시험)
   assert.equal(overdue.tag, 'sh-watch-2026-11-20-14:30');
   assert.equal(confirmed.tag, overdue.tag);
   assert.equal(device.tag, 'sh-watch-device');
+});
+
+test('문구: 마감 지남과 복귀 확인의 tag 끝에는 구독 id 를 줄인 8자가 붙고, 같은 구독이면 두 종류의 tag 가 같다', () => {
+  for (const lang of LANGS) {
+    for (const reviewed of REVIEWS) {
+      const input = { date: TODAY, time: '14:30', lang, subId: SUB_A };
+      const overdue = JSON.parse(pushPayload(PUSH_KIND.OVERDUE, input, reviewed));
+      const confirmed = JSON.parse(pushPayload(PUSH_KIND.CONFIRMED, input, reviewed));
+      assert.equal(overdue.tag, 'sh-watch-2026-11-20-14:30-148b919b', lang);
+      assert.equal(overdue.tag, watchNotificationTag(TODAY, '14:30', watchTagPart(SUB_A)), lang);
+      // 같은 구독이면 확인 알림이 같은 마감의 마감 지남 알림을 갈아 끼운다
+      assert.equal(confirmed.tag, overdue.tag, lang);
+      // payload 는 여전히 네 값뿐이고 구독 id 원문은 어디에도 없다
+      for (const p of [overdue, confirmed]) {
+        assert.deepEqual(Object.keys(p).sort(), ['body', 'tag', 'title', 'url']);
+        assert.ok(!JSON.stringify(p).includes(SUB_A), 'payload 에 구독 id 원문이 있다');
+      }
+    }
+  }
+  // 구독이 다르면 같은 날짜·시각이어도 tag 가 다르다(두 환자의 같은 분 마감이 서로 갈아 끼우지 않는다)
+  const a = JSON.parse(pushPayload(PUSH_KIND.OVERDUE, { date: TODAY, time: '14:30', lang: 'ko', subId: SUB_A }, REVIEWS[0]));
+  const b = JSON.parse(pushPayload(PUSH_KIND.OVERDUE, { date: TODAY, time: '14:30', lang: 'ko', subId: SUB_B }, REVIEWS[0]));
+  assert.equal(b.tag, 'sh-watch-2026-11-20-14:30-1c7e2345');
+  assert.notEqual(a.tag, b.tag);
+  assert.equal(a.body, b.body, '문구는 같다(서버에 환자 이름이 없다)');
+});
+
+test('문구: subId 가 없거나 형식이 틀려도 null 이 아니고 옛 모양 tag 로 만든다. 환자 마감 알림과 기기 바뀜은 subId 를 줘도 그대로다', () => {
+  const base = { date: TODAY, time: '14:30', lang: 'ko' };
+  for (const kind of [PUSH_KIND.OVERDUE, PUSH_KIND.CONFIRMED]) {
+    for (const subId of [undefined, null, '', 'short', 'A'.repeat(21), 'A'.repeat(23), `${'A'.repeat(21)}=`, 42, {}]) {
+      const payload = pushPayload(kind, { ...base, subId }, REVIEWS[0]);
+      assert.notEqual(payload, null, `${kind} ${JSON.stringify(subId)}: 알림을 버리지 않는다`);
+      assert.equal(JSON.parse(payload).tag, 'sh-watch-2026-11-20-14:30', `${kind} ${JSON.stringify(subId)}`);
+    }
+  }
+  assert.equal(JSON.parse(pushPayload(PUSH_KIND.PATIENT_REMINDER, { ...base, subId: SUB_A }, REVIEWS[0])).tag, 'sh-back-2026-11-20-14:30');
+  assert.equal(JSON.parse(pushPayload(PUSH_KIND.DEVICE_CHANGED, { ...base, subId: SUB_A }, REVIEWS[0])).tag, 'sh-watch-device');
 });
 
 test('문구: 모르는 kind, 형식이 틀린 시각은 null 이다', () => {
@@ -554,8 +601,14 @@ test('armPending: 예약 어댑터가 던지거나 messageId 가 없으면 실�
     throw new Error('어댑터 실패');
   };
   assert.deepEqual(await armPending(ctx, watchKey, [TODAY]), { armed: 0, failed: 2 });
+  // 던진 발행도 실패한 발행이다. 잡은 자리를 돌려주고 armFail 에 센다
+  assert.equal(await dailyCount(ctx, 'arm', watchKey), '0');
+  assert.equal(await dailyCount(ctx, 'armFail', watchKey), '2');
   ctx.scheduler.schedule = async () => ({ ok: true });
   assert.deepEqual(await armPending(ctx, watchKey, [TODAY]), { armed: 0, failed: 2 });
+  // messageId 가 없는 응답도 같다
+  assert.equal(await dailyCount(ctx, 'arm', watchKey), '0');
+  assert.equal(await dailyCount(ctx, 'armFail', watchKey), '4');
   assert.deepEqual((await readDay(ctx, watchKey, TODAY)).armed, {});
 });
 
@@ -615,31 +668,52 @@ test('armPending: 오늘 함께 있음인 날짜는 걸지 않는다(검토 B2)'
   assert.deepEqual((await readDay(ctx, watchKey, TODAY)).armed, {});
 });
 
+/** 그 시각이 든 하루 창(UTC)의 계수기 키 */
+const dailyCounterKey = (ctx, bucket, watchKey, ms = ctx.now()) =>
+  ctx.keys.rate(rateKeyOf({ bucket, subject: watchKey }, SECRET), Math.floor(ms / 86_400_000));
+
 /** 지켜보기의 지금 하루 창 계수기 값(없으면 null) */
 async function dailyCount(ctx, bucket, watchKey) {
-  const counter = ctx.keys.rate(rateKeyOf({ bucket, subject: watchKey }, SECRET), Math.floor(ctx.now() / 86_400_000));
-  const [value] = await ctx.kv.exec([['GET', counter]]);
+  const [value] = await ctx.kv.exec([['GET', dailyCounterKey(ctx, bucket, watchKey)]]);
   return value;
 }
 
-// 최종 검토(2026-11-15)에서 성공한 발행만 세게 바꿨다. 한도에 닿으면 엿보기만 하므로 계수기는 120 에서 멈춘다(예전에는 121)
+/** 지켜보기의 지금 하루 창 arm 계수기에 닿는 INCR·DECR 배치 수를 센다. 부른 뒤의 배치만 센다 */
+function countArmBatches(ctx, watchKey) {
+  const key = dailyCounterKey(ctx, 'arm', watchKey);
+  const seen = { INCR: 0, DECR: 0 };
+  const inner = ctx.kv;
+  ctx.kv = {
+    async exec(batch) {
+      for (const name of ['INCR', 'DECR']) if (batch.some((c) => c[0] === name && c[1] === key)) seen[name] += 1;
+      return inner.exec(batch);
+    },
+  };
+  return seen;
+}
+
+// 최종 검토(2026-11-15)에서 성공한 발행만 세게 바꿨다. 한도를 넘겨 센 것은 바로 되돌리므로 계수기는 120 에서 멈춘다(예전에는 121)
 test('armPending: 지켜보기마다 하루 120건까지 발행하고, 넘으면 이번 호출의 남은 마감을 모두 실패로 센다(검토 I2)', async () => {
   const ctx = testCtx();
   const { watchKey } = await seed(ctx, { deadlines: ['14:30', '15:00', '16:00'] });
   await replaceDays(ctx, watchKey, [{ date: TOMORROW, deadlines: ['10:00'] }]);
   for (let i = 0; i < 119; i += 1) await countRate(ctx, 'arm', watchKey);
+  const batches = countArmBatches(ctx, watchKey);
   // 120번째는 발행하고, 121번째에서 막히면 그날 남은 마감과 다음 날짜의 마감까지 발행하지 않는다
   assert.deepEqual(await armPending(ctx, watchKey, [TODAY, TOMORROW]), { armed: 1, failed: 3 });
+  // 자리를 못 잡은 뒤로는 남은 마감마다 자리를 다시 잡아 보지 않는다(120번째 INCR, 121번째 INCR 과 되돌리는 DECR 뿐)
+  assert.deepEqual(batches, { INCR: 2, DECR: 1 });
   assert.deepEqual(
     ctx.scheduler.calls.map((c) => `${c.body.d} ${c.body.t}`),
     [`${TODAY} 14:30`],
   );
-  // 막힌 뒤로는 계수기를 더 올리지 않는다(120 에서 멈춘다). 한도에 막힌 것은 실패한 발행이 아니라 armFail 에도 세지 않는다
+  // 막힌 뒤로는 계수기가 120 그대로다(넘겨 센 것은 되돌린다). 한도에 막힌 것은 실패한 발행이 아니라 armFail 에도 세지 않는다
   assert.equal(await dailyCount(ctx, 'arm', watchKey), '120');
   assert.equal(await dailyCount(ctx, 'armFail', watchKey), null);
-  // 다음 호출도 발행하지 않는다
+  // 다음 호출도 발행하지 않는다. 자리를 잡아 보는 것은 첫 마감 한 번이다
   assert.deepEqual(await armPending(ctx, watchKey, [TODAY, TOMORROW]), { armed: 0, failed: 3 });
   assert.equal(ctx.scheduler.calls.length, 1);
+  assert.deepEqual(batches, { INCR: 3, DECR: 2 });
   // 걸지 못한 마감은 표시가 없어 다음 창(UTC 자정 = 09:00 KST)에 다시 건다
   ctx.clock.set('2026-11-21T00:00:00Z');
   assert.deepEqual(await armPending(ctx, watchKey, [TOMORROW]), { armed: 1, failed: 0 });
@@ -681,6 +755,271 @@ test('armPending: 실패가 하루 40건(armFail)을 넘으면 이번 호출에�
   ctx.scheduler.fail = false;
   assert.deepEqual(await armPending(ctx, watchKey, [TODAY, TOMORROW]), { armed: 4, failed: 0 });
   assert.equal(await dailyCount(ctx, 'arm', watchKey), '4');
+});
+
+// ---- 예약 발행 한도: 먼저 세고 실패하면 되돌린다 ----
+
+/** 발행을 조금 늦추는 예약 업체로 바꾼다. 동시에 부른 호출들이 발행이 끝나기 전에 한도를 보게 된다 */
+function slowPublish(ctx, ms = 5) {
+  const inner = ctx.scheduler.schedule;
+  ctx.scheduler.schedule = async (args) => {
+    await new Promise((resolve) => {
+      setTimeout(resolve, ms);
+    });
+    return inner(args);
+  };
+}
+
+/** 오늘부터 닷새에 마감을 하나씩 둔 지켜보기. 날짜마다 따로 부르면 호출 하나가 마감 하나를 건다 */
+async function seedFiveDays(ctx) {
+  const dates = [TODAY, TOMORROW, '2026-11-22', '2026-11-23', '2026-11-24'];
+  const { watchKey } = await seed(ctx, { deadlines: null });
+  await replaceDays(
+    ctx,
+    watchKey,
+    dates.map((date) => ({ date, deadlines: ['14:30'] })),
+  );
+  return { watchKey, dates };
+}
+
+test('armPending: 동시에 걸어도 예약 업체가 받은 발행은 하루 120건을 넘지 않는다', async () => {
+  const ctx = testCtx();
+  const { watchKey, dates } = await seedFiveDays(ctx);
+  for (let i = 0; i < 119; i += 1) await countRate(ctx, 'arm', watchKey);
+  slowPublish(ctx);
+  // 남은 자리는 하나다. 서로 다른 날짜를 거는 호출 다섯이 함께 들어온다
+  const results = await Promise.all(dates.map((date) => armPending(ctx, watchKey, [date])));
+  assert.equal(ctx.scheduler.calls.length, 1);
+  assert.equal(
+    results.reduce((sum, r) => sum + r.armed, 0),
+    1,
+  );
+  // 자리를 못 잡은 호출은 시도하지 않고 failed 로 센다
+  for (const r of results) assert.equal(r.armed + r.failed, 1);
+  // 넘겨 센 것은 모두 되돌려 계수기는 한도 값 그대로다
+  assert.equal(await dailyCount(ctx, 'arm', watchKey), '120');
+  assert.equal(await dailyCount(ctx, 'armFail', watchKey), null);
+  let armedDays = 0;
+  for (const date of dates) armedDays += Object.keys((await readDay(ctx, watchKey, date)).armed).length;
+  assert.equal(armedDays, 1);
+});
+
+test('armPending: 동시 호출 가운데 자리를 잡은 발행이 실패하면 자리가 돌아와 다음 호출이 건다', async () => {
+  const ctx = testCtx();
+  const { watchKey, dates } = await seedFiveDays(ctx);
+  for (let i = 0; i < 119; i += 1) await countRate(ctx, 'arm', watchKey);
+  slowPublish(ctx);
+  ctx.scheduler.fail = true;
+  const results = await Promise.all(dates.map((date) => armPending(ctx, watchKey, [date])));
+  // 자리를 잡은 호출 하나만 발행을 시도했고 실패했다. 나머지는 자리를 못 잡아 시도하지 않았다
+  assert.equal(ctx.scheduler.calls.length, 1);
+  for (const r of results) assert.deepEqual(r, { armed: 0, failed: 1 });
+  assert.equal(await dailyCount(ctx, 'arm', watchKey), '119');
+  assert.equal(await dailyCount(ctx, 'armFail', watchKey), '1');
+  // 예약 업체가 돌아오면 다음 호출이 남은 자리 하나를 쓴다
+  ctx.scheduler.fail = false;
+  assert.deepEqual(await armPending(ctx, watchKey, dates), { armed: 1, failed: 4 });
+  assert.equal(await dailyCount(ctx, 'arm', watchKey), '120');
+});
+
+test('armPending: 발행하는 동안 자리를 잡아 두고, 실패한 발행은 자리를 돌려준다', async () => {
+  const ctx = testCtx();
+  const { watchKey } = await seed(ctx, { deadlines: ['14:30', '18:00'] });
+  for (let i = 0; i < 5; i += 1) await countRate(ctx, 'arm', watchKey);
+  const during = [];
+  const inner = ctx.scheduler.schedule;
+  ctx.scheduler.schedule = async (args) => {
+    during.push(await dailyCount(ctx, 'arm', watchKey));
+    return inner(args);
+  };
+  ctx.scheduler.fail = true;
+  assert.deepEqual(await armPending(ctx, watchKey, [TODAY]), { armed: 0, failed: 2 });
+  // 발행 전에 먼저 세어 발행 중에는 하나 늘어 있고, 실패하면 발행 전 값으로 돌아온다
+  assert.deepEqual(during, ['6', '6']);
+  assert.equal(await dailyCount(ctx, 'arm', watchKey), '5');
+  assert.equal(await dailyCount(ctx, 'armFail', watchKey), '2');
+  // 성공한 발행은 잡은 자리를 그대로 둔다(따로 한 번 더 세지 않는다)
+  ctx.scheduler.fail = false;
+  during.length = 0;
+  assert.deepEqual(await armPending(ctx, watchKey, [TODAY]), { armed: 2, failed: 0 });
+  assert.deepEqual(during, ['6', '7']);
+  assert.equal(await dailyCount(ctx, 'arm', watchKey), '7');
+
+  // 한 번도 걸지 못한 지켜보기는 계수기가 0 으로 남고, 그 키에도 만료(창 길이 + 60초)가 걸려 있다
+  const fresh = testCtx();
+  const f = await seed(fresh);
+  const key = dailyCounterKey(fresh, 'arm', f.watchKey);
+  fresh.scheduler.fail = true;
+  assert.deepEqual(await armPending(fresh, f.watchKey, [TODAY]), { armed: 0, failed: 1 });
+  assert.deepEqual(await fresh.kv.exec([['GET', key]]), ['0']);
+  fresh.clock.advanceMin(24 * 60);
+  assert.deepEqual(await fresh.kv.exec([['GET', key]]), ['0']);
+  fresh.clock.advanceMin(1);
+  assert.deepEqual(await fresh.kv.exec([['GET', key]]), [null]);
+});
+
+test('armPending: 발행하는 사이 창이 바뀌어도 자리를 잡은 창의 계수기만 움직이고, 새 창의 계수기는 생기지 않는다', async () => {
+  /** 23:59:59Z(하루 창의 마지막 1초)에 자리를 잡고, 발행하는 사이 시계가 다음 날 00:00:02Z 로 넘어간다 */
+  async function acrossMidnight(ok) {
+    const ctx = testCtx({ at: '2026-11-20T23:59:59Z' }); // 11-21 08:59:59 KST
+    const { watchKey } = await seed(ctx, { date: TOMORROW, deadlines: ['14:30'] });
+    for (let i = 0; i < 7; i += 1) await countRate(ctx, 'arm', watchKey);
+    const oldKey = dailyCounterKey(ctx, 'arm', watchKey);
+    const newKey = dailyCounterKey(ctx, 'arm', watchKey, Date.parse('2026-11-21T00:00:02Z'));
+    assert.notEqual(oldKey, newKey);
+    const inner = ctx.scheduler.schedule;
+    let during = null;
+    ctx.scheduler.schedule = async (args) => {
+      during = await ctx.kv.exec([['GET', oldKey], ['GET', newKey]]);
+      ctx.clock.set('2026-11-21T00:00:02Z');
+      return ok ? inner(args) : { ok: false };
+    };
+    const result = await armPending(ctx, watchKey, [TOMORROW]);
+    const after = await ctx.kv.exec([['GET', oldKey], ['GET', newKey]]);
+    return { ctx, watchKey, result, during, after };
+  }
+
+  // 실패: 옛 창의 계수기가 발행 전 값으로 돌아가고, 새 창에 -1 짜리 계수기가 생기지 않는다
+  const failed = await acrossMidnight(false);
+  assert.deepEqual(failed.result, { armed: 0, failed: 1 });
+  assert.deepEqual(failed.during, ['8', null]);
+  assert.deepEqual(failed.after, ['7', null]);
+  // 실패는 지금 창의 armFail 에 센다(실패 한도 처리는 그대로다)
+  assert.equal(await dailyCount(failed.ctx, 'armFail', failed.watchKey), '1');
+  // 새 창의 첫 발행은 1 부터 센다
+  failed.ctx.scheduler.schedule = async () => ({ ok: true, messageId: 'm-next' });
+  assert.deepEqual(await armPending(failed.ctx, failed.watchKey, [TOMORROW]), { armed: 1, failed: 0 });
+  assert.equal(await dailyCount(failed.ctx, 'arm', failed.watchKey), '1');
+
+  // 성공: 자리는 잡은 창에 남고 새 창에는 세지 않는다
+  const sent = await acrossMidnight(true);
+  assert.deepEqual(sent.result, { armed: 1, failed: 0 });
+  assert.deepEqual(sent.after, ['8', null]);
+});
+
+test('armPending: 자리를 돌려주다 저장소가 실패하면 KvError 를 던지고, 그 자리 1건은 그날 창에 남는다', async () => {
+  const isUnavailable = (err) => err instanceof KvError && err.code === 'KV_UNAVAILABLE';
+  const ctx = testCtx();
+  const { watchKey } = await seed(ctx, { deadlines: ['14:30', '18:00'] });
+  const inner = ctx.kv;
+  ctx.scheduler.fail = true;
+  failKvWhen(ctx, (batch) => hasCommand(batch, 'DECR'));
+  // 다른 저장소 장애와 같이 그대로 던진다(마감 올리기와 하루 1회 예약은 처리기가 503 으로 바꾼다). 남은 마감은 시도하지 않는다
+  await assert.rejects(armPending(ctx, watchKey, [TODAY]), isUnavailable);
+  assert.equal(ctx.scheduler.calls.length, 1);
+  // 하루 1회 예약도 그대로 던진다
+  await assert.rejects(armIndexedDates(ctx, [TODAY]), isUnavailable);
+  assert.equal(ctx.scheduler.calls.length, 2);
+  ctx.kv = inner;
+  // 돌려주지 못한 자리가 호출마다 1건씩 남았다. 실패 계수(armFail)와 걸림 표시는 쓰지 않았다
+  assert.equal(await dailyCount(ctx, 'arm', watchKey), '2');
+  assert.equal(await dailyCount(ctx, 'armFail', watchKey), null);
+  assert.deepEqual((await readDay(ctx, watchKey, TODAY)).armed, {});
+  // 저장소와 예약 업체가 돌아오면 다음 호출이 건다. 남은 자리만큼 그날 덜 걸 뿐이다
+  ctx.scheduler.fail = false;
+  assert.deepEqual(await armPending(ctx, watchKey, [TODAY]), { armed: 2, failed: 0 });
+  assert.equal(await dailyCount(ctx, 'arm', watchKey), '4');
+
+  // 한도를 넘겨 센 것을 되돌리다 실패해도 던진다. 계수기는 한도를 넘은 값으로 남고 그 창은 막힌 채다(더 걸지 않는 방향)
+  const over = testCtx();
+  const o = await seed(over);
+  for (let i = 0; i < 120; i += 1) await countRate(over, 'arm', o.watchKey);
+  const overInner = over.kv;
+  failKvWhen(over, (batch) => hasCommand(batch, 'DECR'));
+  await assert.rejects(armPending(over, o.watchKey, [TODAY]), isUnavailable);
+  over.kv = overInner;
+  assert.equal(await dailyCount(over, 'arm', o.watchKey), '121');
+  assert.deepEqual(await armPending(over, o.watchKey, [TODAY]), { armed: 0, failed: 1 });
+  assert.equal(await dailyCount(over, 'arm', o.watchKey), '121');
+  assert.equal(over.scheduler.calls.length, 0);
+});
+
+test('armPending: 자리를 못 잡은 호출은 그 뒤 다른 호출이 자리를 돌려줘도 이번 호출에서는 다시 잡지 않는다(보호자 먼저)', async () => {
+  /**
+   * 계수기 119. 호출 X(오늘 14:30)가 마지막 자리를 잡고 발행하는 동안, 환자 구독이 있는 호출 Y(내일)가 보호자 첫 마감에서
+   * 자리를 못 잡는다. Y 가 넘겨 센 것을 되돌린 바로 뒤 X 의 발행이 실패해 자리가 돌아온다. Y 가 그 자리를 다시 잡으면
+   * 보호자 마감을 건너뛰고 뒤 마감이나 환자 예약만 걸게 된다.
+   */
+  async function run(deadlines) {
+    const ctx = testCtx();
+    const { watchKey } = await seed(ctx);
+    await replaceDays(ctx, watchKey, [{ date: TOMORROW, deadlines }]);
+    for (let i = 0; i < 119; i += 1) await countRate(ctx, 'arm', watchKey);
+    let enterX;
+    const xPublishing = new Promise((resolve) => {
+      enterX = resolve;
+    });
+    let releaseX;
+    const yCapped = new Promise((resolve) => {
+      releaseX = resolve;
+    });
+    const inner = ctx.scheduler.schedule;
+    ctx.scheduler.schedule = async (args) => {
+      if (args.body.d !== TODAY) return inner(args);
+      ctx.scheduler.calls.push(args);
+      enterX();
+      await yCapped;
+      return { ok: false };
+    };
+    const x = armPending(ctx, watchKey, [TODAY]);
+    await xPublishing;
+    // X 는 환자 구독이 없을 때 읽었다. Y 부터 환자 줄도 본다
+    const { subscription } = subscriptionFixture();
+    await writeSub(ctx, watchKey, { subId: newSubId(), ...subscription, lang: 'ko' }, '2026-11-25', { role: SUB_ROLE.PATIENT });
+    // Y 의 첫 되돌리기(DECR) 배치가 끝나면 X 를 실패로 끝내고, X 가 자리를 돌려줄 때까지 Y 를 붙잡는다
+    let undone = false;
+    const kvInner = ctx.kv;
+    ctx.kv = {
+      async exec(batch) {
+        const out = await kvInner.exec(batch);
+        if (!undone && hasCommand(batch, 'DECR')) {
+          undone = true;
+          releaseX();
+          await x;
+        }
+        return out;
+      },
+    };
+    const y = await armPending(ctx, watchKey, [TOMORROW]);
+    assert.deepEqual(await x, { armed: 0, failed: 1 });
+    return { ctx, watchKey, y };
+  }
+
+  for (const deadlines of [['10:00'], ['10:00', '11:00']]) {
+    const { ctx, watchKey, y } = await run(deadlines);
+    // Y 는 발행을 시도하지 않았다. 보호자·환자 모두 걸림 표시가 없다
+    assert.deepEqual(y, { armed: 0, failed: deadlines.length * 2 }, deadlines.join(','));
+    assert.deepEqual(
+      ctx.scheduler.calls.filter((c) => c.body.d === TOMORROW),
+      [],
+    );
+    const day = await readDay(ctx, watchKey, TOMORROW);
+    assert.deepEqual(day.armed, {});
+    assert.deepEqual(day.patientArmed, {});
+    // 돌아온 자리는 남아 있어 다음 호출이 보호자 첫 마감부터 건다
+    assert.equal(await dailyCount(ctx, 'arm', watchKey), '119');
+  }
+});
+
+test('armPending: 자리를 잡는 배치가 저장소에서 실행된 뒤 응답을 잃으면 KvError 를 던지고, 그 자리 1건은 그날 창에 남는다', async () => {
+  const ctx = testCtx();
+  const { watchKey } = await seed(ctx);
+  const key = dailyCounterKey(ctx, 'arm', watchKey);
+  const inner = ctx.kv;
+  ctx.kv = {
+    async exec(batch) {
+      const out = await inner.exec(batch);
+      // 저장소는 실행했지만 응답이 오지 않는다(시간 초과 등)
+      if (batch.some((c) => c[0] === 'INCR' && c[1] === key)) throw new KvError('KV_UNAVAILABLE');
+      return out;
+    },
+  };
+  await assert.rejects(armPending(ctx, watchKey, [TODAY]), KvError);
+  ctx.kv = inner;
+  assert.equal(ctx.scheduler.calls.length, 0);
+  assert.equal(await dailyCount(ctx, 'arm', watchKey), '1');
+  assert.equal(await dailyCount(ctx, 'armFail', watchKey), null);
+  assert.deepEqual((await readDay(ctx, watchKey, TODAY)).armed, {});
 });
 
 test('armIndexedDates: 하루 발행 한도는 지켜보기마다 따로 센다', async () => {
@@ -857,11 +1196,90 @@ test('processDue: 확인이 없으면 한 번 보낸다', async () => {
   assert.equal(ctx.push.sent.length, 1);
   const body = sentBody(ctx);
   assert.equal(body.body, translate(PUSH_TEXT_KEY[PUSH_KIND.OVERDUE], 'ko', { time: '14:30' }));
-  assert.equal(body.tag, 'sh-watch-2026-11-20-14:30');
+  // tag 끝의 8자는 그 지켜보기의 보호자 구독 id 를 줄인 값이다
+  const { subId } = await readSub(ctx, watchKey);
+  assert.equal(body.tag, `sh-watch-2026-11-20-14:30-${watchTagPart(subId)}`);
+  assert.match(body.tag, /^sh-watch-2026-11-20-14:30-[0-9a-f]{8}$/);
   assert.deepEqual((await readDay(ctx, watchKey, TODAY)).pushed, ['14:30']);
-  // 결과에 식별 값·날짜·시각이 없다
+  // 결과에 식별 값·날짜·시각·태그의 구분 값이 없다
   const blob = JSON.stringify(r);
-  for (const raw of [watchKey, TODAY, '14:30']) assert.ok(!blob.includes(raw), raw);
+  for (const raw of [watchKey, TODAY, '14:30', subId, watchTagPart(subId), 'sh-watch']) assert.ok(!blob.includes(raw), raw);
+  // 구독 id 원문과 구분 값은 암호화되는 payload 의 tag 말고는 나가지 않는다: Topic, 예약 본문, 중복 제거 id 에 없다
+  const outside = JSON.stringify([ctx.push.sent[0].topic, ctx.push.sent[0].subscription, ctx.scheduler.calls]);
+  for (const raw of [subId, watchTagPart(subId)]) assert.ok(!outside.includes(raw), raw);
+  assert.ok(!ctx.push.sent[0].payload.includes(subId), 'payload 에 구독 id 원문이 있다');
+});
+
+test('processDue: 한 기기에서 구독한 두 지켜보기의 같은 분 마감 푸시는 tag 가 달라 서로 갈아 끼우지 않는다', async () => {
+  const ctx = testCtx();
+  const first = await seed(ctx, { sub: null });
+  const second = await seed(ctx, { watchId: OTHER_WATCH_ID, sub: null });
+  // 같은 휴대폰의 브라우저 구독 하나로 두 환자를 구독했다(구독 id 는 지켜보기마다 다르다)
+  const { subscription } = subscriptionFixture();
+  await writeSub(ctx, first.watchKey, { subId: newSubId(), ...subscription, lang: 'ko' }, '2026-11-25');
+  await writeSub(ctx, second.watchKey, { subId: newSubId(), ...subscription, lang: 'ko' }, '2026-11-25');
+  ctx.clock.set('2026-11-20T05:40:00Z'); // 14:40 KST
+  assert.equal((await processDue(ctx, due(first.watchKey))).outcome, DUE_OUTCOME.SENT);
+  assert.equal((await processDue(ctx, due(second.watchKey))).outcome, DUE_OUTCOME.SENT);
+  assert.equal(ctx.push.sent.length, 2);
+  assert.deepEqual(ctx.push.sent[0].subscription, ctx.push.sent[1].subscription, '같은 기기로 갔다');
+  const [tagA, tagB] = [sentBody(ctx, 0).tag, sentBody(ctx, 1).tag];
+  assert.equal(tagA, await tagOfSub(ctx, first.watchKey));
+  assert.equal(tagB, await tagOfSub(ctx, second.watchKey));
+  assert.notEqual(tagA, tagB, '두 환자의 마감 지남이 알림 칸에 따로 남는다');
+  // 날짜·시각 부분은 같다: 다른 것은 끝의 구분 값뿐이다
+  assert.equal(tagA.slice(0, -9), tagB.slice(0, -9));
+  assert.equal(tagA.slice(0, -9), 'sh-watch-2026-11-20-14:30');
+});
+
+test('복귀 확인: 같은 구독이면 마감 지남과 tag 가 같아 갈아 끼우고, 다른 환자의 마감 지남은 건드리지 않는다', async () => {
+  const ctx = testCtx();
+  const first = await seed(ctx, { sub: null });
+  const second = await seed(ctx, { watchId: OTHER_WATCH_ID, sub: null });
+  const { subscription } = subscriptionFixture();
+  await writeSub(ctx, first.watchKey, { subId: newSubId(), ...subscription, lang: 'ko' }, '2026-11-25');
+  await writeSub(ctx, second.watchKey, { subId: newSubId(), ...subscription, lang: 'ko' }, '2026-11-25');
+  ctx.clock.set('2026-11-20T05:40:00Z');
+  await processDue(ctx, due(first.watchKey));
+  await processDue(ctx, due(second.watchKey));
+  // 첫 환자가 '돌아왔어요'를 눌렀다
+  assert.equal(await pushConfirmedOnce(ctx, first.watchKey, TODAY, '14:30'), 'SENT');
+  assert.equal(ctx.push.sent.length, 3);
+  const [overdueA, overdueB, confirmedA] = [0, 1, 2].map((i) => sentBody(ctx, i));
+  assert.equal(confirmedA.body, translate(PUSH_TEXT_KEY[PUSH_KIND.CONFIRMED], 'ko', { time: '14:30' }));
+  assert.equal(confirmedA.tag, overdueA.tag, '같은 환자의 마감 지남을 갈아 끼운다');
+  assert.equal(confirmedA.tag.slice(-8), watchTagPart((await readSub(ctx, first.watchKey)).subId));
+  assert.notEqual(confirmedA.tag, overdueB.tag, '다른 환자의 마감 지남 줄은 남는다');
+});
+
+test('복귀 확인: 마감 지남을 보낸 뒤 다시 구독하면 구독 id 가 바뀌어 복귀 확인의 tag 가 달라진다(받아들인 동작)', async () => {
+  // 서버는 같은 주소의 다시 구독에도 구독 id 를 새로 만든다(guardian.js subscribeGuardian). 그래서 마감 지남과 복귀 확인 사이에
+  // 다시 구독이 끼면 복귀 확인이 마감 지남 줄을 갈아 끼우지 못하고 두 줄이 된다. 알림이 늘어나는 방향이라 받아들였다
+  // (docs/engineering-notes.md). 다시 구독 뒤에도 tag 를 유지하려면 저장이나 계약을 바꿔야 한다
+  const ctx = testCtx();
+  const { watchKey } = await seed(ctx, { sub: null });
+  const { subscription } = subscriptionFixture();
+  const first = await subscribeGuardian(ctx, { watchId: IDS.watchId, subscription, lang: 'ko' });
+  assert.equal(first.ok, true);
+  ctx.clock.set('2026-11-20T05:40:00Z');
+  assert.equal((await processDue(ctx, due(watchKey))).outcome, DUE_OUTCOME.SENT);
+  const overdue = sentBody(ctx, 0);
+  assert.equal(overdue.tag, watchNotificationTag(TODAY, '14:30', watchTagPart(first.subId)));
+
+  // 같은 기기가 다시 구독한다(언어 바뀜의 다시 맞추기, 다시 켜기, 다시 받기)
+  const second = await subscribeGuardian(ctx, { watchId: IDS.watchId, subscription, lang: 'en' });
+  assert.equal(second.ok, true);
+  assert.notEqual(second.subId, first.subId);
+  assert.equal(ctx.push.sent.length, 1, '같은 기기라 기기 바뀜 알림은 없다');
+
+  ctx.clock.set('2026-11-20T05:45:00Z');
+  const back = await markBack(ctx, { watchId: IDS.watchId, writeToken: IDS.writeToken, date: TODAY, by: '14:30' });
+  assert.equal(back.ok, true);
+  assert.equal(ctx.push.sent.length, 2);
+  const confirmed = sentBody(ctx, 1);
+  assert.equal(confirmed.body, translate(PUSH_TEXT_KEY[PUSH_KIND.CONFIRMED], 'en', { time: '14:30' }));
+  assert.equal(confirmed.tag, watchNotificationTag(TODAY, '14:30', watchTagPart(second.subId)));
+  assert.notEqual(confirmed.tag, overdue.tag, '두 줄이 된다(유실은 아니다)');
 });
 
 test('processDue: 같은 예약이 두 번 와도 한 번만 보낸다', async () => {
@@ -1013,7 +1431,8 @@ test('processDue: 자정 경계, 어제 23:55 마감은 다음 날 00:05 에 보
   const { watchKey } = await seed(ctx, { deadlines: ['23:55'] });
   ctx.clock.set('2026-11-20T15:05:00Z'); // 11-21 00:05 KST
   assert.deepEqual(await processDue(ctx, due(watchKey, '23:55')), { outcome: 'SENT', retry: false, statusClass: '2xx' });
-  assert.equal(sentBody(ctx).tag, 'sh-watch-2026-11-20-23:55');
+  assert.equal(sentBody(ctx).tag, await tagOfSub(ctx, watchKey, '23:55'));
+  assert.match(sentBody(ctx).tag, /^sh-watch-2026-11-20-23:55-[0-9a-f]{8}$/, '날짜는 마감의 날짜다');
 });
 
 test('processDue: 푸시 서비스가 RETRY 면 권리를 돌려놓고 retry 가 참이다. 다시 부르면 보낸다', async () => {

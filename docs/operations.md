@@ -186,6 +186,8 @@ Vercel(서울 리전) 설정이 저장소에 있다. `main`에 병합하면 운�
    비워 두면 브랜치 주소를 쓴다. 넣은 뒤 그 미리보기 배포를 Redeploy한다(환경변수는 다시 배포해야 반영된다).
 6. **확인**: 미리보기의 `/api/health`에서 `flags.serverPush` 참, `flags.serverPushKilled` 거짓, `config.serverPushReady` 참,
    `config.serverPushMissing` 빈 배열인지 본다. `/api/push/config`의 `enabled`도 참이어야 한다.
+   실패한 발행(예약 업체가 받지 않은 발행) 뒤 Upstash의 `arm` 계수기(`sh:prev:r:…`)가 줄어드는지 본다. 예약 발행 한도의
+   되돌리기(`DECR`)를 Upstash REST에서 아직 실환경으로 확인하지 않았다(`lib/server/watch/kv.js` 머리 주석).
 7. **하루 1회 예약은 운영 배포에서만 돈다**(Vercel Cron의 성질). 미리보기 시험은 두 경로를 `Authorization: Bearer <CRON_SECRET>`로
    직접 부른다. 미리보기는 보호가 걸려 있으므로 우회 헤더도 함께 싣는다. 아래 값은 자리표시자이고 실제 값은 비밀번호 관리자에서 꺼낸다.
 

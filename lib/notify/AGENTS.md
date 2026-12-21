@@ -28,6 +28,8 @@
   바뀌거나 다른 기기가 가져가면 버튼을 보일 뿐이다. 기기 알림 스위치를 끄거나 권한이 사라지면 이 계정의 서버 구독과 환자 마감 알림을 모두 끈다.
 - 구독 실행기는 `console`을 쓰지 않고 `watchId`·`subId`·쓰기 토큰·구독 주소와 그 해시·계정 키를 URL·오류·기록에 싣지 않는다(요청 본문으로만
   보낸다). 실행기는 던지지 않는다.
+- 알림 칸 태그에는 `subId` 원문을 싣지 않는다. 보호자 마감 지남 태그 끝에 들어가는 것은 `subId`를 줄인 8자(구분 값)뿐이다(아래 '구현
+  방식'). 구분 값과 `subId`는 예약 항목(`NOTIFY_ITEM_FIELDS`)과 저장하는 예약에 넣지 않고, 기기 알림을 낼 때마다 계산한다.
 - **앱이 완전히 닫혀 있으면 알림을 받지 못할 수 있다**는 사실을 숨기지 않는다. 설정 화면에 그대로 적는다.
 - 시점은 조정 가능한 기본값 파일에서 읽는다. 여기에 숫자를 직접 쓰지 않는다.
 - 일정이 바뀌면 예약을 다시 만든다. 지난 일정의 알림이 남아 울리지 않게 한다.
@@ -43,11 +45,20 @@
   가장 최근에 가져온 보호자 사본의 오늘(KST) 하루에 담긴 환자 복귀 마감). 마감 시각에 울리고, 늦게 깨어나도
   `expiresAt` = 마감 + 60분까지는 낸다. 때가 된 id 는 밀려서 내지 않은 것까지 모두 저장소 `overdueSeen` 에 남겨,
   앱을 다시 열어도 다시 내지 않는다.
-- 보호자 마감 지남(`COMPANION_RETURN_PASSED`)의 알림 칸 태그는 서버 푸시와 같은 `sh-watch-<날짜>-<HH:MM>`이다(R4,
-  `watchNotificationTag`·`notificationTagOf`). 서비스 워커로 낼 때 같은 태그 알림이 떠 있으면 내지 않아 같은 마감의 두 알림이 알림
-  칸에서 한 줄이 된다(떠 있는지 묻기는 1초 `TAG_CHECK_TIMEOUT_MS`, 답이 없으면 낸다). 예약과 늦은 알림 창은 서버 알림 계획 결정 15대로
-  그대로이고, 복귀 확인과도 무관하게 울린다. 태그에 환자가 없으므로 예약을 만든 사본과 다른 `watchId`의 사본에 같은 날짜·시각 마감이
-  있으면 예약 id 태그로 낸다(`mayShareWatchTag`, 실행기가 `sharedWatchTag`로 넘기고 기본값은 거짓).
+- 보호자 마감 지남(`COMPANION_RETURN_PASSED`)의 알림 칸 태그는 서버 푸시와 같은 `sh-watch-<날짜>-<HH:MM>-<구분 값>`이다(R4). 조립은
+  서버 푸시 문구(`lib/server/watch/text.js`)와 같은 함수 `watchNotificationTag`(`src/guardian/watchTag.js`)이고 `notificationTagOf`가
+  부른다. 태그 문자열을 여기서 따로 조립하지 않는다. 구분 값은 그 지켜보기 보호자 구독의 `subId`를 줄인 8자다(`watchTagPart`).
+  - 구분 값은 실행기가 낼 때 정한다(`runtime.js`의 `deliverOptions`): 예약을 만든 사본의 `watchId`로 이 계정 구독 기록
+    (`store.readGuardianPush()`의 `subs`)에서 `subId`를 찾아 계산하고, `client.js`의 `deliver`가 `watchTagPart`로 `deliverToDevice`에
+    넘긴다. 찾기는 구독 실행기와 같은 `subOf`(`lib/store/guardianPush.js`)다. 낼 때 읽으므로 다시 구독해 바뀐 `subId`를 따르고 보기
+    전용에서도 읽는다.
+  - 사본에 `watchId`가 없거나(구독 기록을 읽지 않는다), 그 지켜보기의 구독 기록이 없거나, 읽다 던지면 `null`이다. 그때는 구분 값 없는
+    옛 모양 `sh-watch-<날짜>-<HH:MM>`으로 낸다. 운영 스위치가 꺼진 동안은 구독 기록이 생길 수 없어 늘 이 모양이다.
+  - 어느 모양이든 서비스 워커로 낼 때 같은 태그 알림이 떠 있으면 내지 않아 같은 마감의 두 알림이 알림 칸에서 한 줄이 된다(떠 있는지
+    묻기는 1초 `TAG_CHECK_TIMEOUT_MS`, 답이 없으면 낸다). 한 기기에서 구독한 다른 환자의 같은 분 알림과는 구분 값이 달라 서로 갈아
+    끼우지 않는다. 예약과 늦은 알림 창은 서버 알림 계획 결정 15대로 그대로이고, 복귀 확인과도 무관하게 울린다.
+  - 기기 기록의 `subId`가 서버의 지금 구독과 어긋난 동안에는 같은 환자의 두 알림이 두 줄이 된다. 남는 틈은
+    `docs/engineering-notes.md` '보호자 마감 태그의 구분 값은 구독 id를 따른다'에 있다.
 - 환자 마감 지남(`RETURN_PASSED`)은 `sharedBackTag`가 참일 때만 서버 환자 마감 알림(결정 21)과 같은 `sh-back-<날짜>-<HH:MM>`
   (`backNotificationTag`)으로 내고, 같은 태그 알림이 떠 있으면 내지 않는다. 참이 되는 때는 이 계정에 켜진(`pendingOff`가 거짓인)
   환자 마감 알림 기록이 있고 그 `watchId`가 `ON`인 지켜보기와 같을 때다(`runtime.js`의 `deliverOptions`, 읽다 실패하면 거짓). 판정은
@@ -120,6 +131,9 @@
 - 일정을 바꿨을 때 예전 예약이 남지 않는지 확인한다.
 - 보호자 구독 실행기(`test/notify-guardian-push.test.js`), 다시 맞추기·상태 조회 시각(`test/notify-guardian-push-plan.test.js`), 지원
   판별(`test/notify-push-support.test.js`), 마감 지남 태그와 같은 태그 건너뛰기(`test/notify-device.test.js`, `test/notify-runtime.test.js`).
+- 보호자 마감 태그: 조립과 구분 값(`test/guardian-watch-tag.test.js`), 서버 `pushPayload`와 같은 태그인지(`test/notify-device.test.js`),
+  진짜 구독 응답과 진짜 예약 처리로 이은 태그(`test/watch-client-seam.test.js`), 운영 스위치가 꺼진 기기의 동작이 그대로인지와 구분 값을
+  낼 때 읽는지(`test/notify-runtime.test.js`, `test/notify-client.test.js`), 다시 `POST` 뒤의 태그(`test/notify-guardian-push.test.js`).
 - 환자 마감 알림은 같은 실행기 시험의 `describe('환자 마감 알림')`(켜기·끄기, 브라우저 구독 나눠 쓰기, 되돌림 해지, 다시 맞추기, 다시 켜기,
   보기 전용, 결과 줄 열쇠, 해지 400의 `OFF_LOCAL`, 응답을 잃은 켜기의 끄는 중 기록, 환자 다시 켜기 표시)과 `planPatientReconcile` 시험
   (`test/notify-guardian-push-plan.test.js`)이 본다. 켜진 환자 기록 판정은 `test/store-patient-push.test.js`의 `isPatientPushOn` 묶음이

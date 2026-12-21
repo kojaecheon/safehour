@@ -27,7 +27,7 @@
 
 'use strict';
 
-const SW_VERSION = '2026-11-23.1';
+const SW_VERSION = '2026-12-13.1';
 const CACHE_PREFIX = 'safehour-';
 const PAGE_CACHE = `${CACHE_PREFIX}pages-${SW_VERSION}`;
 const ASSET_CACHE = `${CACHE_PREFIX}assets-${SW_VERSION}`;
@@ -65,10 +65,13 @@ const PUSH_URL = '/g';
 const PUSH_TITLE_MAX = 80;
 const PUSH_BODY_MAX = 300;
 /**
- * 서버 푸시 tag: 보호자 기기의 마감별(sh-watch-<날짜>-<HH:MM>)과 기기 바뀜(sh-watch-device), 환자 기기의 마감 알림
- * (sh-back-<날짜>-<HH:MM>)만 싣는다 (lib/server/watch/text.js)
+ * 서버 푸시 tag: 보호자 기기의 마감별(sh-watch-<날짜>-<HH:MM>-<구분 값>)과 기기 바뀜(sh-watch-device), 환자 기기의 마감 알림
+ * (sh-back-<날짜>-<HH:MM>)만 싣는다 (lib/server/watch/text.js).
+ * 구분 값은 서버가 그 지켜보기의 구독 id 를 줄인 8자 소문자 16진수다(src/guardian/watchTag.js). 한 기기에서 구독한 두 환자의 같은
+ * 분 마감 알림이 서로 갈아 끼우지 않게 한다. 구분 값 없는 옛 모양(sh-watch-<날짜>-<HH:MM>)도 계속 받는다: 서버를 되돌렸을 때와
+ * 배포 경계에서 온 푸시가 tag 없이 쌓이지 않게 하려는 것이다. 환자 마감 알림과 기기 바뀜에는 구분 값이 없다
  */
-const PUSH_TAG_RE = /^(sh-watch-(\d{4}-\d{2}-\d{2}-\d{2}:\d{2}|device)|sh-back-\d{4}-\d{2}-\d{2}-\d{2}:\d{2})$/;
+const PUSH_TAG_RE = /^(sh-watch-(\d{4}-\d{2}-\d{2}-\d{2}:\d{2}(-[0-9a-f]{8})?|device)|sh-back-\d{4}-\d{2}-\d{2}-\d{2}:\d{2})$/;
 /**
  * renotify 를 싣는 tag 의 머리. 보호자 기기의 sh-watch- 만 다시 울린다. 환자 마감 알림(sh-back-)은 같은 마감의 기기 마감 지남
  * 알림(lib/notify/device.js backNotificationTag)과 거의 함께 오므로 소리 없이 갈아 끼운다(알림 칸 한 줄, 울림 한 번)
